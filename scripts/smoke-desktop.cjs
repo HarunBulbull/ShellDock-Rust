@@ -21,6 +21,31 @@ function annotate(level, title, message) {
   console.log(`::${level} title=${title}::${clean}`);
 }
 
+/** Process, window and WebView2 log state, for failures on CI runners. */
+async function webviewDiagnostics() {
+  const { execFile } = require("node:child_process");
+  const script = [
+    "$ErrorActionPreference='SilentlyContinue'",
+    "'--- shelldock ---'",
+    "Get-Process shelldock | ForEach-Object { 'pid=' + $_.Id + ' window=' + $_.MainWindowHandle + ' title=' + $_.MainWindowTitle + ' responding=' + $_.Responding + ' session=' + $_.SessionId }",
+    "'--- msedgewebview2 ---'",
+    "Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe'\" | Select-Object -First 4 | ForEach-Object { $_.CommandLine.Substring(0, [Math]::Min(400, $_.CommandLine.Length)) }",
+    "'--- runtime ---'",
+    "Get-ChildItem 'HKLM:/SOFTWARE/WOW6432Node/Microsoft/EdgeUpdate/Clients' | ForEach-Object { $p = Get-ItemProperty $_.PSPath; if ($p.name) { $p.name + ' ' + $p.pv } }",
+    "'--- EBWebView ---'",
+    "$d = Join-Path $env:LOCALAPPDATA 'com.harunbulbul.shelldock/EBWebView'; if (Test-Path $d) { Get-ChildItem $d | Select-Object -First 12 | ForEach-Object { $_.Name } } else { 'missing: ' + $d }",
+    "$log = Get-ChildItem $d -Recurse -Filter '*debug.log' | Select-Object -First 1; if ($log) { Get-Content $log.FullName -Tail 25 }",
+  ].join("; ");
+  return new Promise((done) =>
+    execFile(
+      "powershell.exe",
+      ["-NoProfile", "-Command", script],
+      { timeout: 30_000, windowsHide: true },
+      (_error, stdout, stderr) => done(`${stdout}${stderr}`.slice(0, 3500)),
+    ),
+  );
+}
+
 async function main() {
   if (process.platform !== "win32")
     throw new Error("This smoke test requires Windows and WebView2.");
@@ -43,7 +68,7 @@ async function main() {
     windowsHide: true,
     env: {
       ...process.env,
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port} --remote-debugging-address=127.0.0.1`,
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port} --remote-debugging-address=127.0.0.1 --enable-logging --v=0`,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -64,14 +89,20 @@ async function main() {
     while (true) {
       if (startupError) throw startupError;
       if (child.exitCode !== null)
-        throw new Error(`Application exited during startup: ${child.exitCode}`);
+        throw new Error(
+          `Application exited during startup: ${child.exitCode}` +
+            (child.exitCode === 0
+              ? " (another ShellDock window is probably open; single-instance mode hands off to it — close it and retry)"
+              : ""),
+        );
       try {
         const response = await fetch(`http://127.0.0.1:${port}/json/version`);
         if (response.ok) break;
       } catch {}
       if (Date.now() > deadline)
         throw new Error(
-          "WebView2 did not expose the test debugging endpoint within 120 seconds.",
+          "WebView2 did not expose the test debugging endpoint within 120 seconds.\n" +
+            (await webviewDiagnostics()),
         );
       await new Promise((done) => setTimeout(done, 250));
     }
