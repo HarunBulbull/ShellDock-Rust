@@ -364,5 +364,14 @@ async function main() {
 }
 main().catch((e) => {
   console.error(e);
+  // CI job logs are private; annotations are public, so surface the cause.
+  if (process.env.GITHUB_ACTIONS) {
+    const message = String(e?.stack ?? e?.message ?? e)
+      .slice(0, 3000)
+      .replace(/%/g, "%25")
+      .replace(/\r/g, "")
+      .replace(/\n/g, "%0A");
+    console.log(`::error title=Native file smoke failed::${message}`);
+  }
   process.exitCode = 1;
 });

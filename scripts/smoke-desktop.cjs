@@ -8,6 +8,19 @@ const { access, mkdir, mkdtemp, writeFile, rm } = require("node:fs/promises");
 const net = require("node:net");
 const assert = require("node:assert/strict");
 
+// CI job logs are private; GitHub annotations are not. Failures are reported
+// as annotations so the cause is visible without signing in.
+let stage = "start";
+let appOutput = "";
+function annotate(level, title, message) {
+  if (!process.env.GITHUB_ACTIONS) return;
+  const clean = String(message)
+    .replace(/%/g, "%25")
+    .replace(/\r/g, "")
+    .replace(/\n/g, "%0A");
+  console.log(`::${level} title=${title}::${clean}`);
+}
+
 async function main() {
   if (process.platform !== "win32")
     throw new Error("This smoke test requires Windows and WebView2.");
@@ -25,21 +38,29 @@ async function main() {
   await new Promise((done) => reservation.listen(0, "127.0.0.1", done));
   const port = reservation.address().port;
   await new Promise((done) => reservation.close(done));
+  stage = "launch";
   const child = spawn(executable, [], {
     windowsHide: true,
     env: {
       ...process.env,
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port} --remote-debugging-address=127.0.0.1`,
     },
-    stdio: "ignore",
+    stdio: ["ignore", "pipe", "pipe"],
   });
+  const collect = (chunk) => {
+    appOutput = (appOutput + chunk.toString()).slice(-4000);
+  };
+  child.stdout.on("data", collect);
+  child.stderr.on("data", collect);
   let browser;
   let startupError;
   child.on("error", (error) => {
     startupError = error;
   });
   try {
-    const deadline = Date.now() + 45_000;
+    stage = "wait for WebView2 debugging endpoint";
+    // A fresh CI runner creates the WebView2 profile on first start.
+    const deadline = Date.now() + 120_000;
     while (true) {
       if (startupError) throw startupError;
       if (child.exitCode !== null)
@@ -50,14 +71,15 @@ async function main() {
       } catch {}
       if (Date.now() > deadline)
         throw new Error(
-          "WebView2 did not expose the test debugging endpoint within 45 seconds.",
+          "WebView2 did not expose the test debugging endpoint within 120 seconds.",
         );
       await new Promise((done) => setTimeout(done, 250));
     }
+    stage = "attach to WebView2";
     browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
     const context = browser.contexts()[0];
     let page;
-    for (let attempt = 0; attempt < 100; attempt++) {
+    for (let attempt = 0; attempt < 300; attempt++) {
       page = context
         .pages()
         .find(
@@ -71,10 +93,12 @@ async function main() {
     if (!page) throw new Error("Application WebView page was not created.");
     const errors = [];
     page.on("pageerror", (error) => errors.push(error.message));
+    stage = "render welcome screen";
     await page
       .getByRole("heading", { name: "Your Remote Workspace" })
-      .waitFor();
+      .waitFor({ timeout: 60_000 });
     assert.equal(await page.getByText("Browser preview ·").count(), 0);
+    stage = "native IPC";
     const connections = await page.evaluate(() =>
       window.__TAURI_INTERNALS__.invoke("list_connections"),
     );
@@ -89,6 +113,7 @@ async function main() {
       Array.isArray(connections),
       "Native IPC must return the saved connection list.",
     );
+    stage = "local filesystem listing";
     const listing = await page.evaluate(
       (path) => window.__TAURI_INTERNALS__.invoke("list_local", { path }),
       localFixture,
@@ -98,6 +123,7 @@ async function main() {
       ["folder", "merhaba.txt"],
     );
     assert.equal(listing.entries[0].directory, true);
+    stage = "connection form";
     await page
       .getByRole("button", { name: "New Connection", exact: true })
       .click();
@@ -107,17 +133,19 @@ async function main() {
       true,
     );
     await page.getByRole("button", { name: "Close", exact: true }).click();
+    stage = "screenshot";
     await mkdir("docs/screenshots", { recursive: true });
     // Never write screenshots containing the user's saved server identities.
     // Full file-manager screenshots come from the isolated fixture profile.
     if (connections.length === 0)
       await page.screenshot({ path: "docs/screenshots/windows-native.png" });
+    stage = "browser errors";
     assert.deepEqual(errors, []);
     console.log(
       "PASS: native WebView2 startup, Rust IPC/local filesystem listing, connection form, no browser errors.",
     );
   } finally {
-    if (browser) await browser.close();
+    if (browser) await browser.close().catch(() => {});
     child.kill();
     await new Promise((done) => {
       if (!child.pid || child.exitCode !== null || child.signalCode !== null)
@@ -133,5 +161,10 @@ async function main() {
 }
 main().catch((error) => {
   console.error(error);
+  annotate(
+    "error",
+    `Desktop smoke failed at: ${stage}`,
+    `${error?.message ?? error}${appOutput ? `\n--- app output ---\n${appOutput}` : ""}`,
+  );
   process.exitCode = 1;
 });
