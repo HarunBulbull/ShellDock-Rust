@@ -1252,3 +1252,47 @@ button.subtab {
   margin: 16px 0 6px;
   color: #cfd0d8;
 }
+/* Narrow windows: the session column keeps at least ~360px beside the file
+   manager, and toolbars shrink to icons instead of sliding under it. */
+.file-manager,
+.file-manager.mode-both {
+  max-width: calc(100vw - var(--sidebar-width, 238px) - 360px);
+}
+@media (max-width: 1150px) {
+  .file-manager,
+  .file-manager.mode-both {
+    max-width: calc(100vw - 210px - 360px);
+  }
+  .file-manager.mode-both {
+    min-width: 360px;
+  }
+}
+.session-left-column,
+.terminal-pane,
+.remote-editor {
+  overflow: hidden;
+}
+.remote-editor,
+.terminal-pane {
+  container-type: inline-size;
+}
+.pane-toolbar {
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.pane-toolbar > * {
+  flex-shrink: 0;
+}
+.pane-toolbar > .editor-path {
+  flex-shrink: 1;
+  min-width: 40px;
+}
+@container (max-width: 620px) {
+  .editor-toolbar .editor-badge,
+  .editor-toolbar button > span,
+  .pane-toolbar .cred-badge,
+  .pane-toolbar .small.muted {
+    display: none;
+  }
+}

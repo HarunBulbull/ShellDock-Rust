@@ -905,3 +905,27 @@ test("a failed transfer keeps the queue and can be retried", async ({
   );
   expect(policies).toEqual(["replace", "replace", "different"]);
 });
+
+test("narrow windows keep editor and terminal controls clickable beside the file manager", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1000, height: 680 });
+  await mockDesktop(page);
+  await page.goto("/");
+  await connect(page);
+  const remote = page.getByRole("listbox", { name: "Remote directory" });
+  await remote.getByRole("option", { name: /docker-compose\.yml/ }).dblclick();
+  const editor = page.getByRole("region", {
+    name: "Remote editor for docker-compose.yml",
+  });
+  await expect(editor).toBeVisible();
+  // Must not be covered by the file manager (no force clicks).
+  await editor
+    .getByRole("button", { name: "Close file" })
+    .click({ timeout: 5000 });
+  await expect(editor).toBeHidden();
+  await page
+    .getByRole("button", { name: /^Disconnect$|Disconnect/ })
+    .first()
+    .click({ trial: true, timeout: 5000 });
+});
