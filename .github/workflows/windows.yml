@@ -9,8 +9,8 @@ jobs:
   check:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
@@ -29,15 +29,25 @@ jobs:
       - name: Ensure WebView2 Runtime for native tests
         shell: pwsh
         run: ./scripts/setup-webview2.ps1
+      # WebView2 ignores WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS on hosted
+      # runners, so the smoke builds carry the debugging port themselves.
+      # These --no-bundle builds never replace the NSIS installer above.
+      - name: Build desktop smoke profile
+        run: |
+          node scripts/smoke-config.cjs .tools/desktop-smoke.json --port 9222
+          npm run tauri build -- --no-bundle --config .tools/desktop-smoke.json
       - run: npm run test:desktop
+        env:
+          SHELLDOCK_SMOKE_CDP_PORT: "9222"
       - name: Build isolated native file-test profile
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path .tools | Out-Null
           $identifier = 'com.harunbulbul.shelldock.smoke.' + [Guid]::NewGuid().ToString('N')
-          @{identifier=$identifier} | ConvertTo-Json | Set-Content -Encoding utf8 .tools/smoke-config.json
+          node scripts/smoke-config.cjs .tools/smoke-config.json --port 9223 --identifier $identifier
           npm run tauri build -- --no-bundle --config .tools/smoke-config.json
       - run: node scripts/smoke-files.cjs src-tauri/target/release/shelldock.exe
+        env:
+          SHELLDOCK_SMOKE_CDP_PORT: "9223"
       - uses: actions/upload-artifact@v4
         with:
           name: ShellDock-Windows

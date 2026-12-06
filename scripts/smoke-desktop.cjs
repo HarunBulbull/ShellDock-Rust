@@ -66,16 +66,26 @@ async function main() {
     join(localFixture, "merhaba.txt"),
     "Native local browser fixture",
   );
-  const reservation = net.createServer();
-  await new Promise((done) => reservation.listen(0, "127.0.0.1", done));
-  const port = reservation.address().port;
-  await new Promise((done) => reservation.close(done));
+  // CI builds bake the debugging port into the app (scripts/smoke-config.cjs)
+  // because WebView2 ignores the environment variable on hosted runners.
+  const fixedPort = Number(process.env.SHELLDOCK_SMOKE_CDP_PORT) || 0;
+  let port = fixedPort;
+  if (!port) {
+    const reservation = net.createServer();
+    await new Promise((done) => reservation.listen(0, "127.0.0.1", done));
+    port = reservation.address().port;
+    await new Promise((done) => reservation.close(done));
+  }
   stage = "launch";
   const child = spawn(executable, [], {
     windowsHide: true,
     env: {
       ...process.env,
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port} --remote-debugging-address=127.0.0.1 --enable-logging --v=0`,
+      ...(fixedPort
+        ? {}
+        : {
+            WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port} --remote-debugging-address=127.0.0.1 --enable-logging --v=0`,
+          }),
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
