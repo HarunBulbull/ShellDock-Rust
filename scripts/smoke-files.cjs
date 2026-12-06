@@ -219,21 +219,15 @@ async function main() {
       .click({ modifiers: ["Control"] });
     await page.getByRole("button", { name: "Download selection" }).click();
     await page.getByRole("button", { name: "Start download" }).click();
-    await expect
-      .poll(
-        async () => {
-          try {
-            return await readFile(
-              join(destination, "project", "second.txt"),
-              "utf8",
-            );
-          } catch {
-            return "";
-          }
-        },
-        { timeout: 20000 },
-      )
-      .toBe("native internal drag");
+    // Files download in parallel, so one finished file says nothing about the
+    // others: wait for the whole job before checking the bytes on disk.
+    await expect(page.getByText(/^Completed ·/)).toHaveCount(4, {
+      timeout: 30000,
+    });
+    assert.equal(
+      await readFile(join(destination, "project", "second.txt"), "utf8"),
+      "native internal drag",
+    );
     assert.equal(
       await readFile(join(destination, "first.txt"), "utf8"),
       "replacement verified from server",
