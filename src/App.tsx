@@ -23,8 +23,14 @@ import {
   FileCode,
   Columns2,
 } from "lucide-react";
-import TerminalPane from "./TerminalPane";
+import TerminalPane, { type ShellState } from "./TerminalPane";
 import FilesPane, { type TransferStatus } from "./FilesPane";
+import {
+  connectOptions,
+  getSettings,
+  saveSettings,
+  useSettings,
+} from "./settings";
 import RemoteEditor from "./RemoteEditor";
 import type {
   Connection,
@@ -52,7 +58,29 @@ const blank = (): Connection => ({
   group: "Ungrouped",
   notes: "",
   favorite: false,
+  startupDirectory: "",
 });
+
+const APP_VERSION = "0.3.0";
+const TABS_KEY = "session.tabs";
+
+const busyTransfer = (t?: TransferStatus) =>
+  Boolean(
+    t &&
+    (t.status === "planning" ||
+      t.status === "transferring" ||
+      t.status === "reconnecting" ||
+      t.queued > 0),
+  );
+
+const formatBytes = (n: number) =>
+  n < 1024
+    ? `${n} B`
+    : n < 1048576
+      ? `${(n / 1024).toFixed(1)} KB`
+      : n < 1073741824
+        ? `${(n / 1048576).toFixed(1)} MB`
+        : `${(n / 1073741824).toFixed(2)} GB`;
 
 export default function App() {
   const [connections, setConnections] = useState<Connection[]>([]),
@@ -62,6 +90,7 @@ export default function App() {
     [tabs, setTabs] = useState<ExtendedSessionTab[]>([]),
     [active, setActive] = useState(""),
     [sessions, setSessions] = useState<Record<string, string | null>>({}),
+    [shellStates, setShellStates] = useState<Record<string, ShellState>>({}),
     [query, setQuery] = useState(""),
     [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(
       () => {
@@ -123,20 +152,79 @@ export default function App() {
     ),
     [splitByTab, setSplitByTab] = useState<Record<string, boolean>>({}),
     [refreshTokens, setRefreshTokens] = useState<Record<string, number>>({});
+  const settingsValue = useSettings();
+  const restoredOnce = useRef(false);
 
   async function reload() {
-    if (!desktop) return;
+    if (!desktop) return [] as Connection[];
     const [list, creds] = await Promise.all([
       invoke<Connection[]>("list_connections"),
       invoke<string[]>("list_saved_credentials").catch(() => []),
     ]);
     setConnections(list);
     setSavedCredentials(new Set(creds));
+    return list;
   }
 
   useEffect(() => {
-    void reload().catch((e) => setError(errorText(e)));
+    void reload()
+      .then((list) => {
+        // Reopen the previous session tabs, disconnected, like the macOS app.
+        if (restoredOnce.current) return;
+        restoredOnce.current = true;
+        if (getSettings().restoreTabs) {
+          try {
+            const saved = JSON.parse(
+              localStorage.getItem(TABS_KEY) || "{}",
+            ) as {
+              ids?: string[];
+              active?: string;
+            };
+            const restored = (saved.ids ?? [])
+              .map((cid) => list.find((c) => c.id === cid))
+              .filter((c): c is Connection => Boolean(c))
+              .map((connection) => ({
+                key: crypto.randomUUID(),
+                connection,
+                restored: true,
+              }));
+            if (restored.length) {
+              setTabs(restored);
+              setActiveViewByTab(
+                Object.fromEntries(restored.map((t) => [t.key, "terminal"])),
+              );
+              setActive(
+                (
+                  restored.find((t) => t.connection.id === saved.active) ??
+                  restored[0]
+                ).key,
+              );
+            }
+          } catch {
+            /* ignore malformed session state */
+          }
+        }
+      })
+      .catch((e) => setError(errorText(e)));
+    if (desktop)
+      void invoke<string | null>("startup_warning")
+        .then((warning) => {
+          if (warning) setError(warning);
+        })
+        .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (!restoredOnce.current) return;
+    const saved = new Set(connections.map((c) => c.id));
+    const ids = [
+      ...new Set(
+        tabs.map((t) => t.connection.id).filter((cid) => saved.has(cid)),
+      ),
+    ];
+    const activeId = tabs.find((t) => t.key === active)?.connection.id;
+    localStorage.setItem(TABS_KEY, JSON.stringify({ ids, active: activeId }));
+  }, [tabs, active, connections]);
 
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
@@ -272,17 +360,13 @@ export default function App() {
   }
 
   function requestCloseTab(key: string) {
-    const tInfo = transferInfo[key];
-    const hasBusyTransfer =
-      tInfo &&
-      (tInfo.status === "planning" ||
-        tInfo.status === "transferring" ||
-        tInfo.status === "verifying" ||
-        tInfo.queued > 0);
+    const hasBusyTransfer = busyTransfer(transferInfo[key]);
     const hasUnsavedEditors = (editorsByTab[key] ?? []).some(
       (d) => d.text !== d.savedText,
     );
-    if (hasBusyTransfer || hasUnsavedEditors) {
+    const connectedConfirm =
+      settingsValue.confirmClose && shellStates[key] === "connected";
+    if (hasBusyTransfer || hasUnsavedEditors || connectedConfirm) {
       setCloseTabConfirm(key);
       return;
     }
@@ -317,6 +401,11 @@ export default function App() {
       return next;
     });
     setSessions((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    setShellStates((prev) => {
       const next = { ...prev };
       delete next[key];
       return next;
@@ -360,6 +449,7 @@ export default function App() {
       const res = await invoke<TestConnectionResult>("test_connection", {
         connection: editing,
         secret: editingSecret,
+        options: connectOptions(),
       });
       setTestResult(res);
     } catch (e) {
@@ -427,6 +517,7 @@ export default function App() {
       group: "Quick Connect",
       notes: "",
       favorite: false,
+      startupDirectory: "",
     };
     if (quickForm.saveConnection && desktop) {
       try {
@@ -820,7 +911,7 @@ export default function App() {
           <button onClick={() => setSettings(true)}>
             <Settings size={16} /> Settings & about
           </button>
-          <span className="small muted">v0.2.3 · Windows</span>
+          <span className="small muted">v{APP_VERSION} · Windows</span>
         </div>
       </aside>
       <main className="main">
@@ -837,13 +928,9 @@ export default function App() {
           >
             <ArrowDownUp size={16} />
             <span>Transfers</span>
-            {Object.values(transferInfo).some(
-              (t) =>
-                t.status === "planning" ||
-                t.status === "transferring" ||
-                t.status === "verifying" ||
-                t.queued > 0,
-            ) && <span className="status-dot online" />}
+            {Object.values(transferInfo).some(busyTransfer) && (
+              <span className="status-dot online" />
+            )}
           </button>
           <button
             title="Quick connect (Ctrl+Shift+N)"
@@ -916,13 +1003,27 @@ export default function App() {
                         : transferInfo[tab.key].status}{" "}
                       · {transferInfo[tab.key].completed}/
                       {transferInfo[tab.key].total} files
+                      {transferInfo[tab.key].totalBytes
+                        ? ` · ${formatBytes(transferInfo[tab.key].bytes)} / ${formatBytes(transferInfo[tab.key].totalBytes)}`
+                        : ""}
+                      {transferInfo[tab.key].speed
+                        ? ` · ${formatBytes(transferInfo[tab.key].speed)}/s`
+                        : ""}
                       {transferInfo[tab.key].skipped
                         ? ` · ${transferInfo[tab.key].skipped} skipped`
                         : ""}
                       {transferInfo[tab.key].queued
                         ? ` · ${transferInfo[tab.key].queued} queued`
                         : ""}
+                      {transferInfo[tab.key].failed
+                        ? ` · ${transferInfo[tab.key].failed} failed`
+                        : ""}
                     </small>
+                    {transferInfo[tab.key].message && (
+                      <small className="transfer-summary-message">
+                        {transferInfo[tab.key].message}
+                      </small>
+                    )}
                   </span>
                 </button>
               ))}
@@ -972,9 +1073,21 @@ export default function App() {
                     setTabMenu({ x: e.clientX, y: e.clientY, tab: t });
                   }}
                 >
-                  <button onClick={() => setActive(t.key)}>
+                  <button
+                    onClick={() => setActive(t.key)}
+                    title={shellStates[t.key] ?? "disconnected"}
+                  >
                     <span
-                      className={`status-dot ${sessions[t.key] ? "online" : ""}`}
+                      className={`status-dot ${
+                        shellStates[t.key] === "connected"
+                          ? "online"
+                          : shellStates[t.key] === "reconnecting" ||
+                              shellStates[t.key] === "connecting"
+                            ? "pending"
+                            : shellStates[t.key] === "failed"
+                              ? "offline"
+                              : ""
+                      }`}
                     />
                     {t.connection.name}
                   </button>
@@ -1093,6 +1206,7 @@ export default function App() {
                         >
                           <TerminalPane
                             connection={t.connection}
+                            autoConnect={!t.restored}
                             active={isActiveTab && showTerminal}
                             hasSavedCredential={savedCredentials.has(
                               t.connection.id,
@@ -1111,6 +1225,13 @@ export default function App() {
                                 prev[t.key] === id
                                   ? prev
                                   : { ...prev, [t.key]: id },
+                              )
+                            }
+                            onState={(state) =>
+                              setShellStates((prev) =>
+                                prev[t.key] === state
+                                  ? prev
+                                  : { ...prev, [t.key]: state },
                               )
                             }
                           />
@@ -1164,6 +1285,7 @@ export default function App() {
                 <FilesPane
                   key={tab.key}
                   id={sessions[tab.key] ?? null}
+                  startupDirectory={tab.connection.startupDirectory ?? ""}
                   active={files && active === tab.key}
                   refreshToken={refreshTokens[tab.key] ?? 0}
                   onTransfer={(status) =>
@@ -1210,10 +1332,14 @@ export default function App() {
         )}
         <footer className="status-bar">
           <span
-            className={`status-dot ${Object.values(sessions).some(Boolean) ? "online" : ""}`}
+            className={`status-dot ${Object.values(shellStates).includes("connected") ? "online" : ""}`}
           />
           <span>
-            {Object.values(sessions).filter(Boolean).length} active sessions
+            {Object.values(shellStates).filter((s) => s === "connected").length}{" "}
+            active sessions
+            {Object.values(shellStates).some((s) => s === "reconnecting")
+              ? ` · ${Object.values(shellStates).filter((s) => s === "reconnecting").length} reconnecting`
+              : ""}
           </span>
           <span className="spacer" />
           <span>SSH2 / SFTP</span>
@@ -1519,6 +1645,16 @@ export default function App() {
               </label>
             )}
             <label>
+              Startup remote folder <span className="muted">(optional)</span>
+              <input
+                placeholder="Home folder, e.g. /var/www"
+                value={editing.startupDirectory ?? ""}
+                onChange={(e) =>
+                  setEditing({ ...editing, startupDirectory: e.target.value })
+                }
+              />
+            </label>
+            <label>
               Notes
               <textarea
                 rows={2}
@@ -1730,8 +1866,12 @@ export default function App() {
           >
             <h2>Close active tab?</h2>
             <p>
-              This session has an active file transfer or unsaved editor
-              changes. Closing the tab will stop them.
+              {busyTransfer(transferInfo[closeTabConfirm]) ||
+              (editorsByTab[closeTabConfirm] ?? []).some(
+                (d) => d.text !== d.savedText,
+              )
+                ? "This session has an active file transfer or unsaved editor changes. Closing the tab will stop them."
+                : "This tab is connected. Closing it ends the SSH session."}
             </p>
             <div className="actions">
               <button onClick={() => setCloseTabConfirm(null)}>Cancel</button>
@@ -1799,27 +1939,115 @@ export default function App() {
           <div
             role="dialog"
             aria-modal="true"
-            aria-label="About ShellDock"
-            className="modal narrow"
+            aria-label="Settings"
+            className="modal settings-modal"
           >
-            <h2>ShellDock for Windows</h2>
-            <p>Version 0.2.3</p>
-            <p className="muted">
-              Tauri 2 · React · Rust · libssh2 · xterm.js · CodeMirror 6
+            <div className="modal-title">
+              <div className="round-icon">
+                <Settings size={20} />
+              </div>
+              <div>
+                <h2>Settings</h2>
+                <p className="muted">ShellDock for Windows {APP_VERSION}</p>
+              </div>
+              <button
+                type="button"
+                title="Close"
+                onClick={() => setSettings(false)}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <h3>Connections</h3>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={settingsValue.autoReconnect}
+                onChange={(e) =>
+                  saveSettings({ autoReconnect: e.target.checked })
+                }
+              />{" "}
+              Reconnect dropped sessions automatically
+            </label>
+            <div className="form-row">
+              <label>
+                Keepalive interval (seconds)
+                <input
+                  type="number"
+                  min={5}
+                  max={300}
+                  value={settingsValue.keepaliveSecs}
+                  onChange={(e) =>
+                    saveSettings({ keepaliveSecs: Number(e.target.value) })
+                  }
+                />
+              </label>
+              <label>
+                Connection timeout (seconds)
+                <input
+                  type="number"
+                  min={3}
+                  max={120}
+                  value={settingsValue.timeoutSecs}
+                  onChange={(e) =>
+                    saveSettings({ timeoutSecs: Number(e.target.value) })
+                  }
+                />
+              </label>
+            </div>
+            <h3>Transfers</h3>
+            <label>
+              Parallel connections per transfer
+              <select
+                value={settingsValue.transferWorkers}
+                onChange={(e) =>
+                  saveSettings({ transferWorkers: Number(e.target.value) })
+                }
+              >
+                {[1, 2, 3, 4, 6, 8].map((n) => (
+                  <option key={n} value={n}>
+                    {n}
+                    {n === 4 ? " (recommended)" : ""}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <p className="muted small">
+              Folders with many small files transfer much faster in parallel.
+              Interrupted transfers reconnect and continue from the last byte.
             </p>
-            <p>
-              Host keys are pinned per host and port. Saved passwords and key
-              passphrases use Windows Credential Manager. Deleting a saved
+            <h3>Workspace</h3>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={settingsValue.restoreTabs}
+                onChange={(e) =>
+                  saveSettings({ restoreTabs: e.target.checked })
+                }
+              />{" "}
+              Reopen previous tabs on startup
+            </label>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={settingsValue.confirmClose}
+                onChange={(e) =>
+                  saveSettings({ confirmClose: e.target.checked })
+                }
+              />{" "}
+              Ask before closing a connected tab
+            </label>
+            <h3>About</h3>
+            <p className="muted small">
+              Tauri 2 · React · Rust · libssh2 · xterm.js · CodeMirror 6. Host
+              keys are pinned per host and port. Saved passwords and key
+              passphrases use Windows Credential Manager; deleting a saved
               connection removes its credential.
             </p>
-            <p>
-              Includes auto-connect on saved credentials, pooled SFTP, recursive
-              remote deletion, two-way Local ↔ Remote & Explorer drag-and-drop,
-              and a non-blocking remote code editor with auto-sync external edit
-              support.
-            </p>
             <div className="actions">
-              <button onClick={() => setSettings(false)}>Close</button>
+              <button className="primary" onClick={() => setSettings(false)}>
+                Done
+              </button>
             </div>
           </div>
         </div>

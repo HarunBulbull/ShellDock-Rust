@@ -9,11 +9,15 @@ export interface Connection {
   group: string;
   notes: string;
   favorite: boolean;
+  /** Remote folder opened first in the file manager (empty = home). */
+  startupDirectory?: string;
 }
 
 export interface SessionTab {
   key: string;
   connection: Connection;
+  /** Reopened from the previous run; waits for the user to connect. */
+  restored?: boolean;
 }
 
 export interface FileEntry {
@@ -117,10 +121,39 @@ export interface ExternalEditEvent {
   message: string | null;
 }
 
+export interface ShellClosed {
+  /** requested: closed by ShellDock · exit: remote shell exited ·
+   *  signal: shell killed (e.g. reboot) · lost: connection failure */
+  reason: "requested" | "exit" | "signal" | "lost";
+  exitStatus: number | null;
+  signal: string | null;
+}
+
 export type TerminalEvent =
   | { kind: "output"; data: number[] }
-  | { kind: "closed" }
+  | { kind: "closed"; data: ShellClosed }
   | { kind: "error"; data: string };
+
+export interface BatchProgress {
+  completedBytes: number;
+  totalBytes: number;
+  completedFiles: number;
+  totalFiles: number;
+  skippedFiles: number;
+  failedFiles: number;
+  current: string;
+  status: string;
+  bytesPerSec: number;
+  message: string | null;
+  /** "size" or "content": what each finished file was checked against. */
+  verification: string;
+  errors: string[];
+}
+
+export interface ExternalDragResult {
+  dropped: boolean;
+  destination: string | null;
+}
 
 export const desktop = "__TAURI_INTERNALS__" in window;
 

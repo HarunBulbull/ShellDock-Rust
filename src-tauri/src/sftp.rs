@@ -1,7 +1,11 @@
-use crate::{authenticate, blocking, drag_out, err, files, Backend, Context, FileEntry, Result};
+use crate::{
+    authenticate, blocking, drag_out, err, files, is_transport_error, ssh_error, Backend, Context,
+    FileEntry, Live, Result,
+};
 use serde::Serialize;
 use ssh2::{FileStat, Session, Sftp};
 use std::{
+    collections::HashMap,
     fs,
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -10,7 +14,7 @@ use std::{
         Arc, Mutex,
     },
     thread,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use tauri::{AppHandle, Emitter, State};
 
@@ -19,7 +23,47 @@ const PREVIEW_BYTES: u64 = 512_000;
 
 pub struct PooledSftp {
     pub sftp: Sftp,
-    pub _session: Session,
+    pub session: Session,
+    pub last_used: Instant,
+}
+
+impl PooledSftp {
+    pub fn connect(ctx: &Context) -> Result<Self> {
+        let session = authenticate(ctx)?;
+        let sftp = session.sftp().map_err(|e| ssh_error(&e))?;
+        Ok(Self {
+            sftp,
+            session,
+            last_used: Instant::now(),
+        })
+    }
+}
+
+/// Keeps idle pooled SFTP connections alive so NAT/firewall idle timers do not
+/// silently drop them, and discards connections whose transport has failed so
+/// the next file operation reconnects immediately instead of timing out.
+pub fn spawn_pool_keepalive(sessions: Arc<Mutex<HashMap<String, Live>>>) {
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_secs(10));
+        let slots: Vec<SftpSlot> = match sessions.lock() {
+            Ok(map) => map.values().map(|live| live.sftp.clone()).collect(),
+            Err(_) => return,
+        };
+        for slot in slots {
+            let Ok(mut guard) = slot.try_lock() else {
+                continue;
+            };
+            let Some(pooled) = guard.as_mut() else {
+                continue;
+            };
+            if pooled.last_used.elapsed() < Duration::from_secs(15) {
+                continue;
+            }
+            if pooled.session.keepalive_send().is_err() {
+                *guard = None;
+            }
+        }
+    });
 }
 
 #[derive(Serialize)]
@@ -125,13 +169,14 @@ impl From<&str> for SftpError {
 impl SftpError {
     fn is_transport(&self) -> bool {
         match self {
-            Self::Ssh(e) => !matches!(e.code(), ssh2::ErrorCode::SFTP(_)),
+            Self::Ssh(e) => is_transport_error(e),
             Self::Msg(_) => false,
         }
     }
 
     fn into_string(self) -> String {
         match self {
+            Self::Ssh(e) if is_transport_error(&e) => ssh_error(&e),
             Self::Ssh(e) => e.to_string(),
             Self::Msg(s) => s,
         }
@@ -146,33 +191,38 @@ fn sftp_slots(state: &Backend, id: &str) -> Result<(Arc<Context>, SftpSlot)> {
     Ok((live.context.clone(), live.sftp.clone()))
 }
 
-fn connect_sftp(ctx: &Context) -> Result<PooledSftp> {
-    let session = authenticate(ctx)?;
-    let sftp = session.sftp().map_err(err)?;
-    Ok(PooledSftp {
-        sftp,
-        _session: session,
-    })
-}
-
 fn with_sftp<T>(
     ctx: &Context,
     slot: &Mutex<Option<PooledSftp>>,
     mut op: impl FnMut(&Sftp) -> std::result::Result<T, SftpError>,
 ) -> Result<T> {
     let mut guard = slot.lock().map_err(err)?;
-    let mut was_cached = guard.is_some();
+    let was_cached = guard.is_some();
     if guard.is_none() {
-        *guard = Some(connect_sftp(ctx)?);
+        *guard = Some(PooledSftp::connect(ctx)?);
     }
-    match op(&guard.as_ref().unwrap().sftp) {
-        Ok(value) => Ok(value),
+    let result = op(&guard.as_ref().unwrap().sftp);
+    match result {
+        Ok(value) => {
+            if let Some(pooled) = guard.as_mut() {
+                pooled.last_used = Instant::now();
+            }
+            Ok(value)
+        }
+        // A cached connection may have died while idle (sleep, Wi-Fi change,
+        // NAT timeout). Reconnect once and repeat the operation transparently.
         Err(error) if was_cached && error.is_transport() => {
             *guard = None;
-            *guard = Some(connect_sftp(ctx)?);
-            was_cached = false;
-            let _ = was_cached;
-            op(&guard.as_ref().unwrap().sftp).map_err(SftpError::into_string)
+            *guard = Some(PooledSftp::connect(ctx)?);
+            match op(&guard.as_ref().unwrap().sftp) {
+                Ok(value) => Ok(value),
+                Err(error) => {
+                    if error.is_transport() {
+                        *guard = None;
+                    }
+                    Err(error.into_string())
+                }
+            }
         }
         Err(error) => {
             if error.is_transport() {
@@ -719,11 +769,32 @@ pub async fn open_remote_external(
                     pending_since = None;
                     let upload_result = (|| -> Result<()> {
                         let bytes = fs::read(&local_file).map_err(err)?;
-                        let session = authenticate(&ctx)?;
-                        let sftp = session.sftp().map_err(err)?;
-                        write_remote_sftp(&sftp, &remote_for_thread, &bytes, None, true)
-                            .map(|_| ())
-                            .map_err(SftpError::into_string)
+                        let mut last_error = String::new();
+                        // Saves must not be lost to a brief network drop.
+                        for attempt in 0..3u64 {
+                            if attempt > 0 {
+                                thread::sleep(Duration::from_secs(2 * attempt));
+                            }
+                            let pooled = match PooledSftp::connect(&ctx) {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    last_error = e;
+                                    continue;
+                                }
+                            };
+                            match write_remote_sftp(
+                                &pooled.sftp,
+                                &remote_for_thread,
+                                &bytes,
+                                None,
+                                true,
+                            ) {
+                                Ok(_) => return Ok(()),
+                                Err(e) if e.is_transport() => last_error = e.into_string(),
+                                Err(e) => return Err(e.into_string()),
+                            }
+                        }
+                        Err(last_error)
                     })();
                     let event = match upload_result {
                         Ok(()) => ExternalEditEvent {
@@ -752,6 +823,33 @@ pub async fn open_remote_external(
     });
 
     Ok(edit_id)
+}
+
+/// Streams a remote file through SHA-256 on a dedicated connection so large
+/// files do not block directory browsing.
+#[tauri::command]
+pub async fn remote_checksum(
+    state: State<'_, Backend>,
+    id: String,
+    path: String,
+) -> Result<String> {
+    let ctx = crate::context(&state, &id)?;
+    blocking(move || {
+        let pooled = PooledSftp::connect(&ctx)?;
+        let stat = pooled
+            .sftp
+            .stat(Path::new(&path))
+            .map_err(|e| SftpError::from(e).into_string())?;
+        if stat.is_dir() {
+            return Err("Checksums are only available for files.".into());
+        }
+        let mut file = pooled
+            .sftp
+            .open(Path::new(&path))
+            .map_err(|e| SftpError::from(e).into_string())?;
+        files::sha256_reader(&mut file)
+    })
+    .await
 }
 
 #[tauri::command]

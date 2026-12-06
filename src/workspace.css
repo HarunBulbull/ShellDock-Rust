@@ -1121,3 +1121,134 @@ button.subtab {
   font-size: 11px;
   color: #8cbff4;
 }
+/* v0.3.0: connection state, transfer list and settings */
+.status-dot.pending {
+  background: #e3b65c;
+  box-shadow: 0 0 0 3px #e3b65c14;
+  animation: dot-pulse 1.2s ease-in-out infinite;
+}
+.status-dot.offline {
+  background: #e0787f;
+}
+@keyframes dot-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .status-dot.pending {
+    animation: none;
+  }
+}
+.reconnect-banner.pending {
+  background: #3a3220;
+  border-bottom-color: #5e4f2a;
+  color: #f3dca8;
+}
+.file-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  background: #1e3529;
+  color: #9de4b9;
+  overflow-wrap: anywhere;
+  padding: 8px;
+  font-size: 11px;
+  max-height: 100px;
+  overflow: auto;
+  flex-shrink: 0;
+}
+.file-notice button {
+  margin-left: auto;
+  padding: 0 2px;
+}
+.transfer-list {
+  border-top: 1px solid var(--line);
+  max-height: 42%;
+  overflow: auto;
+  flex-shrink: 0;
+  background: #222225;
+}
+.transfer-list-header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: #29292c;
+  border-bottom: 1px solid var(--line);
+  font-size: 11px;
+}
+.transfer-list-header button {
+  padding: 2px 6px;
+  font-size: 10px;
+}
+.transfer-list .batch-progress {
+  border-top: 0;
+  border-bottom: 1px solid #333338;
+}
+.batch-progress .job-destination {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+}
+.batch-progress .job-status-line {
+  margin-top: 4px;
+}
+.batch-progress.job-reconnecting .job-status-line {
+  color: #f3dca8;
+}
+.batch-progress.job-failed .job-status-line,
+.batch-progress .job-error {
+  color: #f1b6bb;
+}
+.batch-progress.job-completed .job-status-line {
+  color: #9de4b9;
+}
+.batch-progress.job-queued,
+.batch-progress.job-paused,
+.batch-progress.job-cancelled {
+  opacity: 0.8;
+}
+.batch-progress .job-error {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.job-errors {
+  margin-top: 6px;
+  font-size: 10px;
+  color: #d5aeb2;
+}
+.job-errors summary {
+  cursor: pointer;
+}
+.job-errors ul {
+  margin: 4px 0 0;
+  padding-left: 16px;
+  max-height: 120px;
+  overflow: auto;
+}
+.job-errors li {
+  overflow-wrap: anywhere;
+  margin: 2px 0;
+}
+.transfer-summary-message {
+  color: #f3dca8 !important;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.settings-modal {
+  width: min(520px, calc(100vw - 32px));
+  max-height: calc(100vh - 40px);
+  overflow: auto;
+}
+.settings-modal h3 {
+  font-size: 12px;
+  font-weight: 600;
+  margin: 16px 0 6px;
+  color: #cfd0d8;
+}

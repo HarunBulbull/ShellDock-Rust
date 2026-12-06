@@ -1,11 +1,11 @@
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use ssh2::Session;
+use ssh2::{Channel as SshChannel, ErrorCode, Session};
 use std::{
     collections::HashMap,
     fs,
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::{TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::{mpsc, Arc, Mutex},
@@ -23,6 +23,65 @@ pub(crate) fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+// libssh2 session error codes used for user-facing messages and retry decisions.
+const LIBSSH2_ERROR_SOCKET_SEND: i32 = -7;
+const LIBSSH2_ERROR_KEY_EXCHANGE_FAILURE: i32 = -8;
+const LIBSSH2_ERROR_TIMEOUT: i32 = -9;
+const LIBSSH2_ERROR_SOCKET_DISCONNECT: i32 = -13;
+const LIBSSH2_ERROR_PASSWORD_EXPIRED: i32 = -15;
+const LIBSSH2_ERROR_FILE: i32 = -16;
+const LIBSSH2_ERROR_METHOD_NONE: i32 = -17;
+const LIBSSH2_ERROR_AUTHENTICATION_FAILED: i32 = -18;
+const LIBSSH2_ERROR_PUBLICKEY_UNVERIFIED: i32 = -19;
+const LIBSSH2_ERROR_SOCKET_TIMEOUT: i32 = -30;
+const LIBSSH2_ERROR_EAGAIN: i32 = -37;
+const LIBSSH2_ERROR_AGENT_PROTOCOL: i32 = -42;
+const LIBSSH2_ERROR_SOCKET_RECV: i32 = -43;
+const LIBSSH2_ERROR_KEYFILE_AUTH_FAILED: i32 = -48;
+
+/// Translates libssh2 errors into messages a user can act on. The raw libssh2
+/// text is kept in parentheses for diagnostics.
+pub(crate) fn ssh_error(e: &ssh2::Error) -> String {
+    let friendly = match e.code() {
+        ErrorCode::Session(LIBSSH2_ERROR_AUTHENTICATION_FAILED)
+        | ErrorCode::Session(LIBSSH2_ERROR_PUBLICKEY_UNVERIFIED)
+        | ErrorCode::Session(LIBSSH2_ERROR_METHOD_NONE) => {
+            "Authentication failed: the server rejected the username or credential."
+        }
+        ErrorCode::Session(LIBSSH2_ERROR_FILE) | ErrorCode::Session(LIBSSH2_ERROR_KEYFILE_AUTH_FAILED) => {
+            "Authentication failed: the private key could not be read. Check the key file and passphrase."
+        }
+        ErrorCode::Session(LIBSSH2_ERROR_PASSWORD_EXPIRED) => {
+            "Authentication failed: the password has expired on the server."
+        }
+        ErrorCode::Session(LIBSSH2_ERROR_AGENT_PROTOCOL) => {
+            "Authentication failed: the SSH agent is not running or has no usable key."
+        }
+        ErrorCode::Session(LIBSSH2_ERROR_KEY_EXCHANGE_FAILURE) => {
+            "Key exchange failed: the server and ShellDock share no supported algorithm."
+        }
+        ErrorCode::Session(LIBSSH2_ERROR_TIMEOUT) | ErrorCode::Session(LIBSSH2_ERROR_SOCKET_TIMEOUT) => {
+            "The server did not respond in time."
+        }
+        ErrorCode::Session(LIBSSH2_ERROR_SOCKET_DISCONNECT)
+        | ErrorCode::Session(LIBSSH2_ERROR_SOCKET_RECV)
+        | ErrorCode::Session(LIBSSH2_ERROR_SOCKET_SEND) => "The connection to the server was lost.",
+        _ => return e.to_string(),
+    };
+    format!("{friendly} ({})", e.message())
+}
+
+/// SFTP status errors (missing file, permission denied, …) are answers from a
+/// working connection. Everything else comes from the transport.
+pub(crate) fn is_transport_error(e: &ssh2::Error) -> bool {
+    match e.code() {
+        // SSH_FX_NO_CONNECTION / SSH_FX_CONNECTION_LOST
+        ErrorCode::SFTP(6 | 7) => true,
+        ErrorCode::SFTP(_) => false,
+        ErrorCode::Session(_) => true,
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Connection {
@@ -32,10 +91,16 @@ pub struct Connection {
     port: u16,
     username: String,
     auth: String,
+    #[serde(default)]
     private_key: String,
+    #[serde(default)]
     group: String,
+    #[serde(default)]
     notes: String,
+    #[serde(default)]
     favorite: bool,
+    #[serde(default)]
+    startup_directory: String,
 }
 impl Connection {
     fn validate(&self) -> Result<()> {
@@ -55,28 +120,76 @@ impl Connection {
         Ok(())
     }
     fn endpoint(&self) -> String {
-        format!("[{}]:{}", self.host, self.port)
+        format!("[{}]:{}", self.host.trim(), self.port)
     }
 }
+
+/// Per-connection network tuning chosen in Settings.
+#[derive(Clone, Copy, Deserialize, Debug)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ConnectOptions {
+    pub timeout_secs: u32,
+    pub keepalive_secs: u32,
+}
+impl Default for ConnectOptions {
+    fn default() -> Self {
+        Self {
+            timeout_secs: 10,
+            keepalive_secs: 15,
+        }
+    }
+}
+impl ConnectOptions {
+    fn connect_timeout(&self) -> Duration {
+        Duration::from_secs(self.timeout_secs.clamp(3, 120) as u64)
+    }
+    /// libssh2 applies this to every blocking call, so it must exceed one
+    /// network round trip by a wide margin even on slow links.
+    fn session_timeout_ms(&self) -> u32 {
+        (self.timeout_secs.clamp(3, 120) * 1000).max(30_000)
+    }
+    fn keepalive(&self) -> u32 {
+        self.keepalive_secs.clamp(5, 300)
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Store {
+    #[serde(default)]
     connections: Vec<Connection>,
+    #[serde(default)]
     hosts: HashMap<String, String>,
 }
 pub struct Context {
     connection: Connection,
     secret: Zeroizing<String>,
     fingerprint: String,
+    options: ConnectOptions,
+}
+impl Context {
+    #[cfg(test)]
+    fn new(connection: Connection, secret: &str, fingerprint: String) -> Self {
+        Self {
+            connection,
+            secret: Zeroizing::new(secret.to_string()),
+            fingerprint,
+            options: ConnectOptions::default(),
+        }
+    }
 }
 pub enum Input {
     Data(Vec<u8>),
     Resize(u32, u32),
     Close,
 }
+/// A workspace session. It outlives its interactive shell: when the shell
+/// drops, the entry stays so SFTP browsing and transfers keep their identity
+/// and an automatic reconnect can attach a new shell to the same id.
 pub struct Live {
-    input: mpsc::Sender<Input>,
+    input: Option<mpsc::Sender<Input>>,
+    generation: u64,
     context: Arc<Context>,
-    sftp: Arc<Mutex<Option<sftp::PooledSftp>>>,
+    sftp: sftp::SftpSlot,
 }
 struct PendingHandshake {
     session: Session,
@@ -91,6 +204,7 @@ pub struct Backend {
     transfers: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
     handshakes: Mutex<HashMap<String, PendingHandshake>>,
     external_edits: Arc<Mutex<HashMap<String, sftp::ExternalEditHandle>>>,
+    startup_warning: Mutex<Option<String>>,
 }
 fn persist(state: &Backend, store: &Store) -> Result<()> {
     let path = state.path.lock().map_err(err)?;
@@ -98,25 +212,52 @@ fn persist(state: &Backend, store: &Store) -> Result<()> {
     fs::write(&temp, serde_json::to_vec_pretty(store).map_err(err)?).map_err(err)?;
     fs::rename(temp, &*path).map_err(err)
 }
-fn handshake(c: &Connection) -> Result<(Session, String)> {
-    c.validate()?;
-    let addresses = (c.host.as_str(), c.port).to_socket_addrs().map_err(err)?;
-    let mut tcp = None;
+
+fn open_tcp(c: &Connection, options: &ConnectOptions) -> Result<TcpStream> {
+    let host = c.host.trim();
+    let addresses: Vec<_> = (host, c.port)
+        .to_socket_addrs()
+        .map_err(|e| format!("Could not resolve “{host}”: {e}"))?
+        .collect();
+    let timeout = options.connect_timeout();
+    let mut last_error = None;
     for address in addresses {
-        if let Ok(stream) = TcpStream::connect_timeout(&address, Duration::from_secs(10)) {
-            tcp = Some(stream);
-            break;
+        match TcpStream::connect_timeout(&address, timeout) {
+            Ok(stream) => {
+                // Nagle delays interactive keystrokes; TCP keepalive lets Windows
+                // notice a silently dropped route even when SSH traffic is idle.
+                let _ = stream.set_nodelay(true);
+                let keepalive = socket2::TcpKeepalive::new()
+                    .with_time(Duration::from_secs(20))
+                    .with_interval(Duration::from_secs(5));
+                let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
+                return Ok(stream);
+            }
+            Err(e) => last_error = Some(e),
         }
     }
-    let tcp = tcp.ok_or("Unable to reach the SSH server (10 second timeout per address).")?;
-    tcp.set_read_timeout(Some(Duration::from_secs(15)))
-        .map_err(err)?;
-    tcp.set_write_timeout(Some(Duration::from_secs(15)))
-        .map_err(err)?;
+    Err(match last_error {
+        Some(e) if e.kind() == ErrorKind::TimedOut => format!(
+            "Connection to {host}:{} timed out after {} seconds.",
+            c.port,
+            timeout.as_secs()
+        ),
+        Some(e) if e.kind() == ErrorKind::ConnectionRefused => format!(
+            "The server refused the connection on port {}. Check the host and port.",
+            c.port
+        ),
+        Some(e) => format!("Unable to reach {host}:{}: {e}", c.port),
+        None => format!("“{host}” did not resolve to any address."),
+    })
+}
+
+fn handshake(c: &Connection, options: &ConnectOptions) -> Result<(Session, String)> {
+    c.validate()?;
+    let tcp = open_tcp(c, options)?;
     let mut session = Session::new().map_err(err)?;
     session.set_tcp_stream(tcp);
-    session.set_timeout(15_000);
-    session.handshake().map_err(err)?;
+    session.set_timeout(options.session_timeout_ms());
+    session.handshake().map_err(|e| ssh_error(&e))?;
     let (key, _) = session
         .host_key()
         .ok_or("Server did not provide a host key.")?;
@@ -128,33 +269,32 @@ fn authenticate_session(session: Session, fingerprint: &str, context: &Context) 
         return Err("Host key changed. Disconnect and review the server fingerprint.".into());
     }
     let c = &context.connection;
-    match c.auth.as_str() {
-        "password" => session
-            .userauth_password(&c.username, &context.secret)
-            .map_err(err)?,
-        "privateKey" => session
-            .userauth_pubkey_file(
-                &c.username,
-                None,
-                Path::new(&c.private_key),
-                if context.secret.is_empty() {
-                    None
-                } else {
-                    Some(&context.secret)
-                },
-            )
-            .map_err(err)?,
-        "agent" => session.userauth_agent(&c.username).map_err(err)?,
+    let result = match c.auth.as_str() {
+        "password" => session.userauth_password(&c.username, &context.secret),
+        "privateKey" => session.userauth_pubkey_file(
+            &c.username,
+            None,
+            Path::new(&c.private_key),
+            if context.secret.is_empty() {
+                None
+            } else {
+                Some(&context.secret)
+            },
+        ),
+        "agent" => session.userauth_agent(&c.username),
         _ => return Err("Unsupported authentication.".into()),
-    }
+    };
+    result.map_err(|e| ssh_error(&e))?;
     if !session.authenticated() {
-        return Err("Authentication failed.".into());
+        return Err("Authentication failed: the server did not accept the credential.".into());
     }
-    session.set_keepalive(true, 20);
+    // Keepalives are sent explicitly by the shell worker and the SFTP pool
+    // monitor. want_reply=false avoids unconsumed replies on idle sessions.
+    session.set_keepalive(false, context.options.keepalive());
     Ok(session)
 }
 pub(crate) fn authenticate(context: &Context) -> Result<Session> {
-    let (session, fingerprint) = handshake(&context.connection)?;
+    let (session, fingerprint) = handshake(&context.connection, &context.options)?;
     authenticate_session(session, &fingerprint, context)
 }
 pub(crate) async fn blocking<T: Send + 'static>(
@@ -169,19 +309,33 @@ pub(crate) fn context(state: &Backend, id: &str) -> Result<Arc<Context>> {
         .map_err(err)?
         .get(id)
         .map(|s| s.context.clone())
-        .ok_or("Session is closed.".into())
+        .ok_or("Session is closed. Reconnect the server tab.".into())
+}
+fn saved_secret(id: &str) -> Option<Zeroizing<String>> {
+    keyring::Entry::new("ShellDock", id)
+        .and_then(|e| e.get_password())
+        .ok()
+        .filter(|p| !p.is_empty())
+        .map(Zeroizing::new)
 }
 #[tauri::command]
 fn list_connections(state: State<Backend>) -> Result<Vec<Connection>> {
     Ok(state.store.lock().map_err(err)?.connections.clone())
 }
 #[tauri::command]
+fn startup_warning(state: State<Backend>) -> Option<String> {
+    state.startup_warning.lock().ok()?.take()
+}
+#[tauri::command]
 fn save_connection(state: State<Backend>, connection: Connection) -> Result<()> {
     connection.validate()?;
     let mut store = state.store.lock().map_err(err)?;
     let previous = store.connections.clone();
-    store.connections.retain(|c| c.id != connection.id);
-    store.connections.push(connection);
+    if let Some(slot) = store.connections.iter_mut().find(|c| c.id == connection.id) {
+        *slot = connection;
+    } else {
+        store.connections.push(connection);
+    }
     if let Err(e) = persist(&state, &store) {
         store.connections = previous;
         return Err(e);
@@ -221,7 +375,11 @@ fn take_pending_handshake(state: &Backend, c: &Connection) -> Option<(Session, S
 }
 
 #[tauri::command]
-async fn probe_host(state: State<'_, Backend>, connection: Connection) -> Result<HostProbe> {
+async fn probe_host(
+    state: State<'_, Backend>,
+    connection: Connection,
+    options: Option<ConnectOptions>,
+) -> Result<HostProbe> {
     let previous = state
         .store
         .lock()
@@ -231,7 +389,8 @@ async fn probe_host(state: State<'_, Backend>, connection: Connection) -> Result
         .cloned();
     let key = handshake_key(&connection);
     let conn = connection.clone();
-    let (session, fingerprint) = blocking(move || handshake(&conn)).await?;
+    let options = options.unwrap_or_default();
+    let (session, fingerprint) = blocking(move || handshake(&conn, &options)).await?;
     if let Ok(mut map) = state.handshakes.lock() {
         map.retain(|_, item| item.created.elapsed() < Duration::from_secs(60));
         map.insert(
@@ -262,12 +421,7 @@ async fn list_saved_credentials(state: State<'_, Backend>) -> Result<Vec<String>
     blocking(move || {
         Ok(ids
             .into_iter()
-            .filter(|id| {
-                keyring::Entry::new("ShellDock", id)
-                    .and_then(|e| e.get_password())
-                    .map(|p| !p.is_empty())
-                    .unwrap_or(false)
-            })
+            .filter(|id| saved_secret(id).is_some())
             .collect())
     })
     .await
@@ -313,6 +467,7 @@ async fn test_connection(
     state: State<'_, Backend>,
     connection: Connection,
     secret: String,
+    options: Option<ConnectOptions>,
 ) -> Result<TestConnectionResult> {
     connection.validate()?;
     let previous = state
@@ -322,8 +477,9 @@ async fn test_connection(
         .hosts
         .get(&connection.endpoint())
         .cloned();
+    let options = options.unwrap_or_default();
     blocking(move || {
-        let (session, fingerprint) = handshake(&connection)?;
+        let (session, fingerprint) = handshake(&connection, &options)?;
         let trusted = previous.as_deref() == Some(fingerprint.as_str());
         if !trusted {
             return Ok(TestConnectionResult {
@@ -340,16 +496,15 @@ async fn test_connection(
         }
         let mut effective_secret = Zeroizing::new(secret);
         if effective_secret.is_empty() {
-            if let Ok(entry) = keyring::Entry::new("ShellDock", &connection.id) {
-                if let Ok(password) = entry.get_password() {
-                    effective_secret = Zeroizing::new(password);
-                }
+            if let Some(saved) = saved_secret(&connection.id) {
+                effective_secret = saved;
             }
         }
         let ctx = Context {
             connection,
             secret: effective_secret,
             fingerprint: fingerprint.clone(),
+            options,
         };
         authenticate_session(session, &fingerprint, &ctx)?;
         Ok(TestConnectionResult {
@@ -383,13 +538,145 @@ fn trust_host(state: State<Backend>, connection: Connection, fingerprint: String
     }
     Ok(())
 }
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellClosed {
+    /// `requested` (user/app closed it), `exit` (remote shell exited),
+    /// `signal` (remote shell was killed, e.g. server reboot) or `lost`
+    /// (transport failure). The UI reconnects automatically for the last two.
+    reason: &'static str,
+    exit_status: Option<i32>,
+    signal: Option<String>,
+}
 #[derive(Clone, Serialize)]
 #[serde(tag = "kind", content = "data", rename_all = "camelCase")]
 enum TerminalEvent {
     Output(Vec<u8>),
-    Closed,
+    Closed(ShellClosed),
     Error(String),
 }
+
+enum ShellEnd {
+    Requested,
+    Exited(Option<i32>, Option<String>),
+    Lost(String),
+}
+
+fn io_lost(e: std::io::Error) -> ShellEnd {
+    ShellEnd::Lost(match e.kind() {
+        ErrorKind::TimedOut => "The server stopped responding.".into(),
+        _ => format!("The connection to the server was lost ({e})."),
+    })
+}
+
+/// Interactive shell pump. The session is non-blocking; it sleeps only when
+/// idle so bulk output (e.g. `cat` of a log) is not throttled.
+fn run_shell(
+    session: &Session,
+    channel: &mut SshChannel,
+    rx: &mpsc::Receiver<Input>,
+    output: &Channel<TerminalEvent>,
+    keepalive_every: Duration,
+) -> ShellEnd {
+    let mut pending: Vec<u8> = Vec::new();
+    let mut offset = 0usize;
+    let mut buffer = vec![0u8; 32 * 1024];
+    let mut last_keepalive = Instant::now();
+    loop {
+        let mut active = false;
+        loop {
+            match rx.try_recv() {
+                Ok(Input::Data(bytes)) => {
+                    if offset >= pending.len() {
+                        pending.clear();
+                        offset = 0;
+                    }
+                    pending.extend(bytes);
+                }
+                Ok(Input::Resize(cols, rows)) => {
+                    let _ = channel.request_pty_size(
+                        cols.clamp(2, 500),
+                        rows.clamp(2, 200),
+                        None,
+                        None,
+                    );
+                }
+                Ok(Input::Close) | Err(mpsc::TryRecvError::Disconnected) => {
+                    return ShellEnd::Requested
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
+        }
+        while offset < pending.len() {
+            match channel.write(&pending[offset..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    offset += n;
+                    active = true;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => return io_lost(e),
+            }
+        }
+        if offset >= pending.len() && !pending.is_empty() {
+            pending.clear();
+            offset = 0;
+        }
+        let mut read_this_round = 0usize;
+        loop {
+            match channel.read(&mut buffer) {
+                Ok(0) => {
+                    if channel.eof() {
+                        let status = channel.exit_status().ok();
+                        let signal = channel
+                            .exit_signal()
+                            .ok()
+                            .and_then(|s| s.exit_signal)
+                            .filter(|s| !s.is_empty());
+                        return ShellEnd::Exited(status, signal);
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    if output
+                        .send(TerminalEvent::Output(buffer[..n].to_vec()))
+                        .is_err()
+                    {
+                        return ShellEnd::Requested;
+                    }
+                    active = true;
+                    read_this_round += n;
+                    if read_this_round >= 512 * 1024 {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => return io_lost(e),
+            }
+        }
+        // A keepalive sent in non-blocking mode can be left half-written; libssh2
+        // then refuses every other packet with EAGAIN and the terminal freezes.
+        // Send it in blocking mode, only when no channel write is in flight. A
+        // stalled link makes this call time out, which surfaces the dead route.
+        if pending.is_empty() && last_keepalive.elapsed() >= keepalive_every {
+            session.set_blocking(true);
+            let sent = session.keepalive_send();
+            session.set_blocking(false);
+            match sent {
+                Ok(_) => {}
+                Err(e) if e.code() == ErrorCode::Session(LIBSSH2_ERROR_EAGAIN) => {}
+                Err(e) => return ShellEnd::Lost(ssh_error(&e)),
+            }
+            last_keepalive = Instant::now();
+        }
+        if !active {
+            thread::sleep(Duration::from_millis(6));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn connect(
     state: State<'_, Backend>,
@@ -399,6 +686,8 @@ async fn connect(
     output: Channel<TerminalEvent>,
     cols: u32,
     rows: u32,
+    session_id: Option<String>,
+    options: Option<ConnectOptions>,
 ) -> Result<String> {
     connection.validate()?;
     let fingerprint = state
@@ -410,29 +699,31 @@ async fn connect(
         .cloned()
         .ok_or("Review and trust the host key first.")?;
     let pending = take_pending_handshake(&state, &connection);
-    let id = uuid::Uuid::new_v4().to_string();
-    let live_id = id.clone();
     let sessions = state.sessions.clone();
-    let external_edits = state.external_edits.clone();
-    let ctx = Arc::new(Context {
-        connection,
-        secret: Zeroizing::new(secret),
-        fingerprint,
-    });
-    let (tx, rx) = mpsc::channel();
+    let options = options.unwrap_or_default();
     blocking(move || {
-        let mut ctx = ctx;
-        if ctx.secret.is_empty() {
-            if let Ok(entry) = keyring::Entry::new("ShellDock", &ctx.connection.id) {
-                if let Ok(password) = entry.get_password() {
-                    Arc::get_mut(&mut ctx)
-                        .ok_or("Internal credential error")?
-                        .secret = Zeroizing::new(password);
-                }
+        let mut secret = Zeroizing::new(secret);
+        if secret.is_empty() {
+            if let Some(saved) = saved_secret(&connection.id) {
+                secret = saved;
             }
         }
+        let ctx = Arc::new(Context {
+            connection,
+            secret,
+            fingerprint,
+            options,
+        });
         let session = match pending {
-            Some((sess, fp)) => authenticate_session(sess, &fp, &ctx)?,
+            Some((sess, fp)) => match authenticate_session(sess, &fp, &ctx) {
+                Ok(session) => session,
+                // The probed handshake may have gone stale while the user read
+                // the fingerprint dialog. A fresh handshake is re-verified.
+                Err(e) if !e.starts_with("Authentication failed") && !e.starts_with("Host key") => {
+                    authenticate(&ctx)?
+                }
+                Err(e) => return Err(e),
+            },
             None => authenticate(&ctx)?,
         };
         if remember && !ctx.secret.is_empty() {
@@ -441,119 +732,100 @@ async fn connect(
                 .set_password(&ctx.secret)
                 .map_err(err)?;
         }
-        let mut channel = session.channel_session().map_err(err)?;
+        let mut channel = session.channel_session().map_err(|e| ssh_error(&e))?;
         channel
             .request_pty(
                 "xterm-256color",
                 None,
                 Some((cols.clamp(2, 500), rows.clamp(2, 200), 0, 0)),
             )
-            .map_err(err)?;
-        channel.shell().map_err(err)?;
+            .map_err(|e| ssh_error(&e))?;
+        channel.shell().map_err(|e| ssh_error(&e))?;
         session.set_blocking(false);
-        sessions.lock().map_err(err)?.insert(
-            live_id.clone(),
-            Live {
-                input: tx,
-                context: ctx.clone(),
-                sftp: Arc::new(Mutex::new(None)),
-            },
-        );
-        thread::spawn(move || {
-            let result = (|| -> Result<()> {
-                let mut pending = Vec::new();
-                let mut offset = 0;
-                let mut buffer = [0u8; 16384];
-                let mut keepalive = std::time::Instant::now();
-                loop {
-                    loop {
-                        match rx.try_recv() {
-                            Ok(Input::Data(bytes)) => pending.extend(bytes),
-                            Ok(Input::Resize(cols, rows)) => {
-                                let _ = channel.request_pty_size(
-                                    cols.clamp(2, 500),
-                                    rows.clamp(2, 200),
-                                    None,
-                                    None,
-                                );
-                            }
-                            Ok(Input::Close) | Err(mpsc::TryRecvError::Disconnected) => {
-                                return Ok(())
-                            }
-                            Err(mpsc::TryRecvError::Empty) => break,
-                        }
+        let (tx, rx) = mpsc::channel();
+        let (id, generation) = {
+            let mut map = sessions.lock().map_err(err)?;
+            match session_id.filter(|id| map.contains_key(id)) {
+                Some(id) => {
+                    let live = map.get_mut(&id).ok_or("Session vanished.")?;
+                    if let Some(previous) = live.input.replace(tx) {
+                        let _ = previous.send(Input::Close);
                     }
-                    if offset < pending.len() {
-                        match channel.write(&pending[offset..]) {
-                            Ok(n) => offset += n,
-                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (),
-                            Err(e) => return Err(err(e)),
-                        }
-                    }
-                    if offset == pending.len() {
-                        pending.clear();
-                        offset = 0;
-                    }
-                    match channel.read(&mut buffer) {
-                        Ok(n) if n > 0 => {
-                            if output
-                                .send(TerminalEvent::Output(buffer[..n].to_vec()))
-                                .is_err()
-                            {
-                                return Ok(());
-                            }
-                        }
-                        Ok(_) => {
-                            if channel.eof() {
-                                return Ok(());
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (),
-                        Err(e) => return Err(err(e)),
-                    }
-                    if keepalive.elapsed() >= Duration::from_secs(20) {
-                        session.keepalive_send().map_err(err)?;
-                        keepalive = std::time::Instant::now();
-                    }
-                    thread::sleep(Duration::from_millis(8));
+                    live.generation += 1;
+                    live.context = ctx.clone();
+                    (id, live.generation)
                 }
-            })();
-            if let Err(e) = result {
-                let _ = output.send(TerminalEvent::Error(e));
+                None => {
+                    let id = uuid::Uuid::new_v4().to_string();
+                    map.insert(
+                        id.clone(),
+                        Live {
+                            input: Some(tx),
+                            generation: 1,
+                            context: ctx.clone(),
+                            sftp: Arc::new(Mutex::new(None)),
+                        },
+                    );
+                    (id, 1)
+                }
             }
-            if let Ok(mut live) = sessions.lock() {
-                live.remove(&live_id);
+        };
+        let worker_id = id.clone();
+        let keepalive_every = Duration::from_secs(ctx.options.keepalive() as u64);
+        thread::spawn(move || {
+            let end = run_shell(&session, &mut channel, &rx, &output, keepalive_every);
+            if let Ok(mut map) = sessions.lock() {
+                if let Some(live) = map.get_mut(&worker_id) {
+                    if live.generation == generation {
+                        live.input = None;
+                    }
+                }
             }
-            cleanup_session_edits(&external_edits, &live_id);
-            let _ = output.send(TerminalEvent::Closed);
+            let closed = match end {
+                ShellEnd::Requested => ShellClosed {
+                    reason: "requested",
+                    exit_status: None,
+                    signal: None,
+                },
+                ShellEnd::Exited(status, signal) => ShellClosed {
+                    reason: if signal.is_some() { "signal" } else { "exit" },
+                    exit_status: status,
+                    signal,
+                },
+                ShellEnd::Lost(message) => {
+                    let _ = output.send(TerminalEvent::Error(message));
+                    ShellClosed {
+                        reason: "lost",
+                        exit_status: None,
+                        signal: None,
+                    }
+                }
+            };
+            let _ = output.send(TerminalEvent::Closed(closed));
+            let _ = channel.close();
         });
         Ok(id)
     })
     .await
 }
-#[tauri::command]
-fn terminal_write(state: State<Backend>, id: String, data: String) -> Result<()> {
+fn shell_input(state: &Backend, id: &str, input: Input) -> Result<()> {
     state
         .sessions
         .lock()
         .map_err(err)?
-        .get(&id)
-        .ok_or("Session closed")?
-        .input
-        .send(Input::Data(data.into_bytes()))
-        .map_err(err)
+        .get(id)
+        .and_then(|live| live.input.as_ref())
+        .ok_or("The shell is not connected.")?
+        .send(input)
+        .map_err(|_| "The shell is not connected.".to_string())
+}
+#[tauri::command]
+fn terminal_write(state: State<Backend>, id: String, data: String) -> Result<()> {
+    shell_input(&state, &id, Input::Data(data.into_bytes()))
 }
 #[tauri::command]
 fn terminal_resize(state: State<Backend>, id: String, cols: u32, rows: u32) -> Result<()> {
-    state
-        .sessions
-        .lock()
-        .map_err(err)?
-        .get(&id)
-        .ok_or("Session closed")?
-        .input
-        .send(Input::Resize(cols, rows))
-        .map_err(err)
+    shell_input(&state, &id, Input::Resize(cols, rows))
 }
 fn cleanup_session_edits(
     edits: &Mutex<HashMap<String, sftp::ExternalEditHandle>>,
@@ -597,10 +869,14 @@ fn sweep_stale_temp_dirs() {
     }
 }
 
+/// Ends the whole workspace session: shell, pooled SFTP and external edits.
 #[tauri::command]
 fn disconnect(state: State<Backend>, id: String) -> Result<()> {
-    if let Some(live) = state.sessions.lock().map_err(err)?.remove(&id) {
-        let _ = live.input.send(Input::Close);
+    let removed = state.sessions.lock().map_err(err)?.remove(&id);
+    if let Some(live) = removed {
+        if let Some(input) = live.input {
+            let _ = input.send(Input::Close);
+        }
     }
     cleanup_session_edits(&state.external_edits, &id);
     Ok(())
@@ -615,6 +891,39 @@ pub struct FileEntry {
     pub symlink: bool,
     pub modified: u64,
     pub permissions: Option<u32>,
+}
+
+fn load_store(path: &Path) -> (Store, Option<String>) {
+    if !path.exists() {
+        return (Store::default(), None);
+    }
+    match fs::read(path)
+        .map_err(err)
+        .and_then(|bytes| serde_json::from_slice::<Store>(&bytes).map_err(err))
+    {
+        Ok(store) => (store, None),
+        Err(reason) => {
+            // Never silently discard saved servers: keep the unreadable file
+            // next to the new one and tell the user where it is.
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let backup = path.with_extension(format!("corrupt-{stamp}.json"));
+            let copied = fs::copy(path, &backup).is_ok();
+            (
+                Store::default(),
+                Some(if copied {
+                    format!(
+                        "The saved workspace could not be read ({reason}). A copy was kept at {}.",
+                        backup.display()
+                    )
+                } else {
+                    format!("The saved workspace could not be read ({reason}).")
+                }),
+            )
+        }
+    }
 }
 
 pub fn run() {
@@ -633,18 +942,17 @@ pub fn run() {
             let folder = app.path().app_data_dir()?;
             fs::create_dir_all(&folder)?;
             let path = folder.join("workspace.json");
-            let store = if path.exists() {
-                serde_json::from_slice(&fs::read(&path)?)?
-            } else {
-                Store::default()
-            };
+            let (store, warning) = load_store(&path);
             let state = app.state::<Backend>();
             *state.store.lock().unwrap() = store;
             *state.path.lock().unwrap() = path;
+            *state.startup_warning.lock().unwrap() = warning;
+            sftp::spawn_pool_keepalive(state.sessions.clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             list_connections,
+            startup_warning,
             save_connection,
             delete_connection,
             probe_host,
@@ -665,8 +973,10 @@ pub fn run() {
             sftp::write_remote,
             sftp::open_remote_external,
             sftp::stop_remote_external,
+            sftp::remote_checksum,
             files::list_local,
             files::local_action,
+            files::local_checksum,
             files::transfer_batch,
             files::cancel_transfer,
             drag_out::list_local_places,
@@ -681,9 +991,16 @@ pub fn run() {
                 let state = app.state::<Backend>();
                 if let Ok(mut sessions) = state.sessions.lock() {
                     for (_, live) in sessions.drain() {
-                        let _ = live.input.send(Input::Close);
+                        if let Some(input) = live.input {
+                            let _ = input.send(Input::Close);
+                        }
                     }
                 };
+                if let Ok(jobs) = state.transfers.lock() {
+                    for cancel in jobs.values() {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
                 if let Ok(mut edits) = state.external_edits.lock() {
                     for (_, handle) in edits.drain() {
                         handle
@@ -755,12 +1072,8 @@ mod tests {
         c.port = port.trim().parse().unwrap();
         c.username = "tester".into();
         c.auth = "password".into();
-        let (_, fingerprint) = handshake(&c).unwrap();
-        let mut ctx = Context {
-            connection: c,
-            secret: Zeroizing::new("fixture-password".into()),
-            fingerprint,
-        };
+        let (_, fingerprint) = handshake(&c, &ConnectOptions::default()).unwrap();
+        let mut ctx = Context::new(c, "fixture-password", fingerprint);
         let session = authenticate(&ctx).unwrap();
         assert_eq!(
             session.methods(ssh2::MethodType::HostKey),
@@ -837,6 +1150,7 @@ mod tests {
             upload: true,
             policy: "skip".into(),
             verify: true,
+            workers: None,
         };
         let uploaded = files::run_batch(&ctx, &request, &cancel, |_| {}).unwrap();
         assert_eq!(uploaded.completed_files, 2);
@@ -853,6 +1167,7 @@ mod tests {
             upload: false,
             policy: "skip".into(),
             verify: true,
+            workers: None,
         };
         let received = files::run_batch(&ctx, &download, &cancel, |_| {}).unwrap();
         assert_eq!(received.completed_files, 2);
@@ -904,6 +1219,7 @@ mod tests {
             upload: true,
             policy: "replace".into(),
             verify: true,
+            workers: None,
         };
         assert!(files::run_batch(&ctx, &corrupt_request, &cancel, |_| {})
             .unwrap_err()
@@ -922,6 +1238,7 @@ mod tests {
             upload: true,
             policy: "replace".into(),
             verify: true,
+            workers: None,
         };
         assert!(files::run_batch(&ctx, &rejected, &cancel, |_| {})
             .unwrap_err()
@@ -1047,6 +1364,7 @@ mod tests {
             upload: false,
             policy: "replace".into(),
             verify: false,
+            workers: None,
         };
         let large_res = files::run_batch(
             &ctx,
@@ -1067,11 +1385,11 @@ mod tests {
         #[cfg(windows)]
         {
             let drop_dest = tempfile::tempdir().unwrap();
-            let drag_ctx = Arc::new(Context {
-                connection: ctx.connection.clone(),
-                secret: Zeroizing::new(ctx.secret.to_string()),
-                fingerprint: ctx.fingerprint.clone(),
-            });
+            let drag_ctx = Arc::new(Context::new(
+                ctx.connection.clone(),
+                &ctx.secret,
+                ctx.fingerprint.clone(),
+            ));
             drag_out::test_mta_drop_to_dir(drag_ctx, "/minecraft", drop_dest.path()).unwrap();
             assert!(drop_dest.path().join("minecraft/world/empty").is_dir());
             assert_eq!(
@@ -1083,12 +1401,135 @@ mod tests {
                 big_payload
             );
         }
+        // A dropped connection mid-file must reconnect and resume from the
+        // last acknowledged byte instead of failing or truncating the file.
+        let flaky: Vec<u8> = (0..3 * 1024 * 1024 + 777)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        {
+            let mut f = sftp
+                .open_mode(
+                    Path::new("/__drop_once.bin"),
+                    ssh2::OpenFlags::WRITE | ssh2::OpenFlags::CREATE,
+                    0o644,
+                    ssh2::OpenType::File,
+                )
+                .unwrap();
+            f.write_all(&flaky).unwrap();
+            f.close().unwrap();
+        }
+        let resume_dest = tempfile::tempdir().unwrap();
+        let reports = Mutex::new(Vec::<String>::new());
+        let resumed = files::run_batch(
+            &ctx,
+            &files::BatchRequest {
+                job_id: "resume-download".into(),
+                sources: vec!["/__drop_once.bin".into()],
+                destination: resume_dest.path().to_string_lossy().into(),
+                upload: false,
+                policy: "replace".into(),
+                verify: false,
+                workers: None,
+            },
+            &std::sync::atomic::AtomicBool::new(false),
+            |p| reports.lock().unwrap().push(p.status.clone()),
+        )
+        .unwrap();
+        assert_eq!(resumed.completed_files, 1);
+        assert_eq!(resumed.completed_bytes, flaky.len() as u64);
+        assert!(reports.lock().unwrap().iter().any(|s| s == "reconnecting"));
+        assert_eq!(
+            fs::read(resume_dest.path().join("__drop_once.bin")).unwrap(),
+            flaky
+        );
+        // Same for uploads: the fixture drops the link once while /dropzone
+        // receives data past 1 MiB.
+        let session = authenticate(&ctx).unwrap();
+        let sftp = session.sftp().unwrap();
+        sftp.mkdir(Path::new("/dropzone"), 0o755).unwrap();
+        let upload_source = source_dir.path().join("big-upload.bin");
+        fs::write(&upload_source, &flaky).unwrap();
+        let resumed_upload = files::run_batch(
+            &ctx,
+            &files::BatchRequest {
+                job_id: "resume-upload".into(),
+                sources: vec![upload_source.to_string_lossy().into()],
+                destination: "/dropzone".into(),
+                upload: true,
+                policy: "replace".into(),
+                verify: true,
+                workers: None,
+            },
+            &std::sync::atomic::AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(resumed_upload.completed_files, 1);
+        let mut uploaded_back = Vec::new();
+        sftp.open(Path::new("/dropzone/big-upload.bin"))
+            .unwrap()
+            .read_to_end(&mut uploaded_back)
+            .unwrap();
+        assert_eq!(uploaded_back, flaky);
+        // "different" resumes a batch: files with matching sizes are skipped.
+        let resume_again = files::run_batch(
+            &ctx,
+            &files::BatchRequest {
+                job_id: "resume-different".into(),
+                sources: vec!["/__drop_once.bin".into()],
+                destination: resume_dest.path().to_string_lossy().into(),
+                upload: false,
+                policy: "different".into(),
+                verify: false,
+                workers: None,
+            },
+            &std::sync::atomic::AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(resume_again.skipped_files, 1);
+        // Invalid Windows names are reported per file instead of aborting.
+        sftp.mkdir(Path::new("/mixed"), 0o755).unwrap();
+        for name in ["/mixed/ok.txt", "/mixed/bad:name.txt"] {
+            let mut f = sftp
+                .open_mode(
+                    Path::new(name),
+                    ssh2::OpenFlags::WRITE | ssh2::OpenFlags::CREATE,
+                    0o644,
+                    ssh2::OpenType::File,
+                )
+                .unwrap();
+            f.write_all(b"x").unwrap();
+            f.close().unwrap();
+        }
+        let mixed_dest = tempfile::tempdir().unwrap();
+        let mixed = files::run_batch(
+            &ctx,
+            &files::BatchRequest {
+                job_id: "mixed".into(),
+                sources: vec!["/mixed".into()],
+                destination: mixed_dest.path().to_string_lossy().into(),
+                upload: false,
+                policy: "replace".into(),
+                verify: false,
+                workers: None,
+            },
+            &std::sync::atomic::AtomicBool::new(false),
+            |_| {},
+        );
+        #[cfg(windows)]
+        assert!(mixed.unwrap_err().contains("1 of 2 files failed"));
+        #[cfg(not(windows))]
+        assert!(mixed.is_ok());
+        assert!(mixed_dest.path().join("mixed/ok.txt").is_file());
         ctx.fingerprint = "SHA256:wrong-host-key".into();
         assert!(authenticate(&ctx)
             .err()
             .unwrap()
             .contains("Host key changed"));
-        ctx.fingerprint = handshake(&ctx.connection).unwrap().1;
+        ctx.fingerprint = handshake(&ctx.connection, &ConnectOptions::default())
+            .unwrap()
+            .1;
         ctx.secret = Zeroizing::new("incorrect-test-password".into());
         assert!(authenticate(&ctx).is_err());
         ctx.connection.auth = "privateKey".into();
@@ -1113,6 +1554,7 @@ mod tests {
             group: String::new(),
             notes: String::new(),
             favorite: false,
+            startup_directory: String::new(),
         }
     }
     #[test]

@@ -42,6 +42,18 @@ Rust testlerindeki Node SSH fixture loopback'te rastgele port açar; RSA/Ed25519
 
 Gerçek optimize `.exe`, geçici loopback CDP portuyla Playwright üzerinden açıldı; WebView2 içeriği, Rust IPC ve bağlantı formu doğrulandı. Ayrı OpenSSL DLL bağımlılığı bulunmadığı PE import tablosundan kontrol edildi. NSIS x64 kurulumu üretildi; kurulum/kaldırma sihirbazı henüz denenmedi. İlk yerel release paketinde aynı kaynak sürümünden derlenmiş `/O2` statik OpenSSL kütüphaneleri yeniden kullanıldı; normal `npm run tauri build` gerektiğinde bu kütüphaneleri vendored kaynaklardan derler.
 
+## v0.3.0 bağlantı ve transfer modeli
+
+**Oturum kimliği kabuktan bağımsızdır.** Rust `Live` kaydı bağlamı (bağlantı, sır, sabitlenmiş anahtar, ağ seçenekleri) ve SFTP havuzunu tutar; etkileşimli kabuk bunun içinde değiştirilebilir bir `Sender` ile yaşar. Kabuk düştüğünde kayıt silinmez, yalnızca kabuk kanalı boşaltılır. `connect` isteğe bağlı `sessionId` alır ve aynı kayda yeni kabuk bağlar; nesil sayacı eski işçinin yeni kabuğu temizlemesini engeller. Kayıt yalnızca açık `disconnect` veya sekme kapatmada silinir. Böylece dosya paneli ve transferler yeniden bağlanmadan etkilenmez.
+
+**Kapanış nedeni** (`requested`, `exit`, `signal`, `lost`) arayüze bildirilir. `lost` ve `signal` geri çekilmeli otomatik yeniden bağlanmayı başlatır; kimlik doğrulama ve host anahtarı hataları kullanıcıya bırakılır.
+
+**Keepalive.** libssh2, non-blocking modda yarım kalan bir keepalive paketinden sonra farklı adresli her gönderimi `EAGAIN` ile reddeder; bu terminali kalıcı olarak dondurur. Keepalive bu yüzden yalnızca bekleyen kanal yazması yokken, kısa süreli bloklayan modda gönderilir; yanıt vermeyen hat oturum zaman aşımıyla `lost` olur. TCP keepalive ve `TCP_NODELAY` soket düzeyinde açıktır. Havuzlanmış SFTP oturumlarına arka plan izleyicisi 10 saniyede bir keepalive gönderir ve bozulanı atar.
+
+**Transfer motoru** (`files.rs`). Plan çıkarılır, klasörler sırayla oluşturulur, dosyalar N işçi (ayrı SFTP bağlantıları) arasında paylaştırılır. Hatalar dört sınıftadır: `Transport` (yeniden bağlan ve devam et), `Item` (yalnız o dosya başarısız, iş sürer), `Fatal` (kimlik doğrulama, disk dolu), `Cancelled`. `ssh2::File` G/Ç hataları libssh2 kodunu kaybettiğinden, uzak G/Ç hatasında ucuz bir `realpath` turu bağlantının sağlam olup olmadığını belirler. Devam: indirmede yerel `.part` sonundan uzak dosyada `seek`; yüklemede sunucudaki `.part` boyutu ile onaylanan bayt sayısının küçüğünden. EOF’ta sunucu boyutu (`fstat`) karşılaştırılır; erken EOF tekrar okunur, dosya küçülürse baştan alınır. 1 MiB bloklar kullanılır (libssh2 okumada 4× ileri okuma yapar, yazmada tüm bloğu boru hattına verir).
+
+**Explorer’a bırakma.** `QueryContinueDrag` fare bırakıldığında imleç altındaki pencereyi çözer: Masaüstü (`Progman`/`WorkerW`) veya Explorer (`CabinetWClass`; Windows 11 sekmeleri dahil `IShellWindows` → `IShellBrowser` → `IFolderView` → `SIGDN_FILESYSPATH`). Yalnızca dosya listesi alanı (`SHELLDLL_DefView`) kabul edilir; UI Automation ile imleç altındaki klasör simgesi bulunursa hedef o klasördür. Hedef çözülürse sürükleme iptal edilip klasör arayüze döndürülür ve normal transfer kuyruğu kullanılır; çözülemezse sanal dosya (`FILEDESCRIPTORW`/`FILECONTENTS`) yolu sürer.
+
 ## Sonraki mimari adımlar
 
 1. OpenSSH üzerinde vim/tmux/Unicode/resize/uzun oturum ve agent testlerini genişlet; mevcut loopback protokol ve credential testlerini koru.

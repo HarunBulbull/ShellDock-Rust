@@ -12,6 +12,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
+  ArrowDown,
   ArrowLeft,
   ArrowRight,
   ArrowUp,
@@ -25,10 +26,14 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  Hash,
   Home,
   Laptop,
+  Pause,
   Pencil,
+  Play,
   RefreshCw,
+  RotateCcw,
   Search,
   Server,
   Shield,
@@ -38,24 +43,19 @@ import {
   Eye,
 } from "lucide-react";
 import type {
+  BatchProgress,
   DeleteBatchResult,
+  ExternalDragResult,
   FileEntry,
   LocalDirectory,
   LocalPlaces,
   RemoteDirectory,
 } from "./types";
 import { desktop, errorText, formatOctalPermissions } from "./types";
+import { getSettings } from "./settings";
 
-interface Progress {
-  completedBytes: number;
-  totalBytes: number;
-  completedFiles: number;
-  totalFiles: number;
-  skippedFiles: number;
-  current: string;
-  status: string;
-  bytesPerSec?: number;
-}
+type Progress = BatchProgress;
+type Policy = "skip" | "replace" | "different";
 
 interface Pending {
   sources: string[];
@@ -63,12 +63,49 @@ interface Pending {
   upload: boolean;
 }
 
+type JobStatus =
+  | "queued"
+  | "planning"
+  | "transferring"
+  | "reconnecting"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "paused";
+
+interface TransferJob {
+  id: string;
+  /** Backend job id of the current run (a retry gets a new one). */
+  runId: string | null;
+  batch: Pending;
+  policy: Policy;
+  verify: boolean;
+  status: JobStatus;
+  progress: Progress;
+  error: string | null;
+  createdAt: number;
+  startedAt: number | null;
+  finishedAt: number | null;
+}
+
+const ACTIVE_JOB: JobStatus[] = ["planning", "transferring", "reconnecting"];
+const isActive = (job: TransferJob) => ACTIVE_JOB.includes(job.status);
+const isFinished = (job: TransferJob) =>
+  job.status === "completed" ||
+  job.status === "failed" ||
+  job.status === "cancelled";
+
 export interface TransferStatus {
   status: string;
   completed: number;
   total: number;
   queued: number;
   skipped: number;
+  failed: number;
+  bytes: number;
+  totalBytes: number;
+  speed: number;
+  message: string | null;
 }
 
 type SortKey = "name" | "size" | "modified";
@@ -92,6 +129,17 @@ const parentRemote = (current: string) => {
   return current.replace(/\/[^/]+\/?$/, "") || "/";
 };
 
+const duration = (seconds: number) => {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "";
+  if (seconds < 60) return `${Math.ceil(seconds)}s`;
+  if (seconds < 3600)
+    return `${Math.floor(seconds / 60)}m ${Math.ceil(seconds % 60)}s`;
+  return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
+};
+
+const baseName = (path: string) =>
+  path.split(/[\\/]/).filter(Boolean).pop() || path;
+
 const bytes = (n: number) =>
   n < 1024
     ? `${n} B`
@@ -107,9 +155,13 @@ const empty: Progress = {
   completedFiles: 0,
   totalFiles: 0,
   skippedFiles: 0,
+  failedFiles: 0,
   current: "",
   status: "idle",
   bytesPerSec: 0,
+  message: null,
+  verification: "",
+  errors: [],
 };
 
 const dragTypeLocal = "application/x-shelldock-local-paths";
@@ -176,6 +228,7 @@ export default function FilesPane({
   id,
   active = true,
   refreshToken = 0,
+  startupDirectory = "",
   onTransfer,
   onOpenEditor,
   onOpenExternal,
@@ -183,6 +236,7 @@ export default function FilesPane({
   id: string | null;
   active?: boolean;
   refreshToken?: number;
+  startupDirectory?: string;
   onTransfer?: (status: TransferStatus) => void;
   onOpenEditor?: (path: string) => void;
   onOpenExternal?: (path: string) => void;
@@ -197,10 +251,14 @@ export default function FilesPane({
   const [singleWidth, setSingleWidth] = useState(
     () => Number(localStorage.getItem("files.singleWidth")) || 340,
   );
-  const [queuedCount, setQueuedCount] = useState(0);
-  const queued = useRef<
-      { batch: Pending; policy: "skip" | "replace"; verify: boolean }[]
-    >([]),
+  const [jobs, setJobs] = useState<TransferJob[]>([]);
+  const jobsRef = useRef<TransferJob[]>([]),
+    runningJob = useRef<string | null>(null),
+    pausing = useRef(new Set<string>()),
+    autoPaused = useRef(new Set<string>()),
+    progressBuffer = useRef(new Map<string, Progress>()),
+    progressTimer = useRef<number | null>(null),
+    lastRemotePath = useRef<string | null>(null),
     localRequest = useRef(0),
     remoteRequest = useRef(0);
   const [local, setLocal] = useState<LocalDirectory | null>(null),
@@ -232,11 +290,11 @@ export default function FilesPane({
     () => localStorage.getItem("files.confirmTransfers") !== "false",
   );
   const [error, setError] = useState(""),
+    [notice, setNotice] = useState(""),
     [modalError, setModalError] = useState(""),
     [loading, setLoading] = useState(false),
     [pending, setPending] = useState<Pending | null>(null),
-    [policy, setPolicy] = useState<"skip" | "replace">("replace"),
-    [progress, setProgress] = useState<Progress>(empty),
+    [policy, setPolicy] = useState<Policy>("replace"),
     [dropZone, setDropZone] = useState<"local" | "remote" | null>(null),
     [dropFolder, setDropFolder] = useState<{
       side: "local" | "remote";
@@ -262,14 +320,12 @@ export default function FilesPane({
 
   const localElement = useRef<HTMLDivElement>(null),
     remoteElement = useRef<HTMLDivElement>(null),
-    job = useRef<string | null>(null),
     anchor = useRef<Record<string, string>>({}),
     mounted = useRef(true);
 
-  const busy =
-    progress.status === "planning" ||
-    progress.status === "transferring" ||
-    progress.status === "verifying";
+  const activeJob = jobs.find(isActive);
+  const busy = Boolean(activeJob);
+  const queuedCount = jobs.filter((j) => j.status === "queued").length;
 
   const snapshot = useRef({
     id,
@@ -299,20 +355,203 @@ export default function FilesPane({
   const transferCallback = useRef(onTransfer);
   transferCallback.current = onTransfer;
   useEffect(() => {
+    const shown =
+      activeJob ??
+      jobs.find((j) => j.status === "queued") ??
+      jobs.find((j) => j.status !== "paused");
+    const p = shown?.progress ?? empty;
     transferCallback.current?.({
-      status: progress.status,
-      completed: progress.completedFiles,
-      total: progress.totalFiles,
+      status: shown ? shown.status : "idle",
+      completed: p.completedFiles,
+      total: p.totalFiles,
       queued: queuedCount,
-      skipped: progress.skippedFiles,
+      skipped: p.skippedFiles,
+      failed: jobs.filter((j) => j.status === "failed").length,
+      bytes: p.completedBytes,
+      totalBytes: p.totalBytes,
+      speed: shown && isActive(shown) ? p.bytesPerSec : 0,
+      message: shown?.error ?? p.message ?? null,
     });
-  }, [
-    progress.status,
-    progress.completedFiles,
-    progress.totalFiles,
-    progress.skippedFiles,
-    queuedCount,
-  ]);
+  }, [jobs]);
+
+  function commitJobs(next: TransferJob[]) {
+    jobsRef.current = next;
+    if (mounted.current) setJobs(next);
+  }
+  function patchJob(
+    jobId: string,
+    patch: (job: TransferJob) => Partial<TransferJob>,
+  ) {
+    commitJobs(
+      jobsRef.current.map((j) => (j.id === jobId ? { ...j, ...patch(j) } : j)),
+    );
+  }
+  function flushProgress() {
+    if (progressTimer.current !== null) {
+      window.clearTimeout(progressTimer.current);
+      progressTimer.current = null;
+    }
+    if (!progressBuffer.current.size) return;
+    const latest = new Map(progressBuffer.current);
+    progressBuffer.current.clear();
+    commitJobs(
+      jobsRef.current.map((j) => {
+        const value = latest.get(j.id);
+        if (!value) return j;
+        const status: JobStatus =
+          value.status === "reconnecting"
+            ? "reconnecting"
+            : value.status === "planning"
+              ? "planning"
+              : isActive(j)
+                ? "transferring"
+                : j.status;
+        return { ...j, progress: value, status };
+      }),
+    );
+  }
+  /** Progress arrives many times per second; render at most ~8×/s but apply
+   *  state changes (reconnecting, planning → transferring) immediately. */
+  function queueProgress(jobId: string, value: Progress) {
+    const previous =
+      progressBuffer.current.get(jobId) ??
+      jobsRef.current.find((j) => j.id === jobId)?.progress;
+    progressBuffer.current.set(jobId, { ...empty, ...value });
+    if (previous?.status !== value.status) {
+      flushProgress();
+      return;
+    }
+    if (progressTimer.current === null)
+      progressTimer.current = window.setTimeout(flushProgress, 120);
+  }
+
+  async function pumpJobs() {
+    if (runningJob.current || !mounted.current) return;
+    const sessionId = snapshot.current.id;
+    if (!sessionId) return;
+    const next = jobsRef.current.find((j) => j.status === "queued");
+    if (!next) return;
+    runningJob.current = next.id;
+    try {
+      await runJob(next, sessionId);
+    } finally {
+      runningJob.current = null;
+    }
+    void pumpJobs();
+  }
+
+  async function runJob(job: TransferJob, sessionId: string) {
+    const runId = crypto.randomUUID();
+    patchJob(job.id, () => ({
+      runId,
+      status: "planning",
+      error: null,
+      startedAt: Date.now(),
+      finishedAt: null,
+      progress: { ...empty, status: "planning" },
+    }));
+    const channel = new Channel<Progress>();
+    channel.onmessage = (value) => queueProgress(job.id, value);
+    let status: JobStatus = "completed";
+    let failure: string | null = null;
+    let result: Progress | null = null;
+    try {
+      result = await invoke<Progress>("transfer_batch", {
+        id: sessionId,
+        request: {
+          jobId: runId,
+          sources: job.batch.sources,
+          destination: job.batch.destination,
+          upload: job.batch.upload,
+          policy: job.policy,
+          verify: job.verify,
+          workers: getSettings().transferWorkers,
+        },
+        progress: channel,
+      });
+    } catch (e) {
+      const message = errorText(e);
+      status = pausing.current.has(job.id)
+        ? "paused"
+        : message.includes("cancelled")
+          ? "cancelled"
+          : "failed";
+      failure = status === "failed" ? message : null;
+    }
+    pausing.current.delete(job.id);
+    flushProgress();
+    patchJob(job.id, (j) => ({
+      status,
+      error: failure,
+      finishedAt: Date.now(),
+      progress: result ? { ...empty, ...result } : { ...j.progress, status },
+    }));
+    if (!mounted.current || snapshot.current.id !== sessionId) return;
+    if (job.batch.upload) void loadRemote(snapshot.current.path, "none");
+    else if (snapshot.current.localPath)
+      void loadLocal(snapshot.current.localPath, "none");
+  }
+
+  function enqueueJob(batch: Pending, selectedPolicy: Policy, verify: boolean) {
+    const job: TransferJob = {
+      id: crypto.randomUUID(),
+      runId: null,
+      batch,
+      policy: selectedPolicy,
+      verify: batch.upload && verify,
+      status: "queued",
+      progress: empty,
+      error: null,
+      createdAt: Date.now(),
+      startedAt: null,
+      finishedAt: null,
+    };
+    commitJobs([...jobsRef.current, job]);
+    setTransfersVisible(true);
+    void pumpJobs();
+  }
+
+  function cancelJob(job: TransferJob) {
+    if (job.status === "queued" || job.status === "paused") {
+      patchJob(job.id, () => ({ status: "cancelled", finishedAt: Date.now() }));
+      return;
+    }
+    if (isActive(job) && job.runId)
+      void invoke("cancel_transfer", { jobId: job.runId }).catch((e) =>
+        setError(errorText(e)),
+      );
+  }
+
+  function pauseJob(job: TransferJob) {
+    if (job.status === "queued") {
+      patchJob(job.id, () => ({ status: "paused" }));
+      return;
+    }
+    if (isActive(job) && job.runId) {
+      pausing.current.add(job.id);
+      void invoke("cancel_transfer", { jobId: job.runId }).catch(() => {});
+    }
+  }
+
+  /** Resume/retry: finished files are skipped by size, the rest re-sent. */
+  function resumeJob(job: TransferJob) {
+    patchJob(job.id, (j) => ({
+      status: "queued",
+      error: null,
+      finishedAt: null,
+      policy: j.policy === "skip" ? "skip" : "different",
+    }));
+    void pumpJobs();
+  }
+
+  function removeJob(job: TransferJob) {
+    if (isActive(job)) return;
+    commitJobs(jobsRef.current.filter((j) => j.id !== job.id));
+  }
+
+  function clearFinishedJobs() {
+    commitJobs(jobsRef.current.filter((j) => !isFinished(j)));
+  }
 
   async function loadLocal(
     next?: string,
@@ -399,33 +638,64 @@ export default function FilesPane({
     }
     return () => {
       mounted.current = false;
-      if (job.current) void invoke("cancel_transfer", { jobId: job.current });
+      for (const j of jobsRef.current)
+        if (isActive(j) && j.runId)
+          void invoke("cancel_transfer", { jobId: j.runId });
     };
   }, []);
 
   useEffect(() => {
+    if (path && path !== ".") lastRemotePath.current = path;
+  }, [path]);
+
+  // A workspace id stays the same across automatic shell reconnects. It only
+  // changes after an explicit disconnect; then transfers pause and resume with
+  // the next connection, and the remote panel reopens the previous folder.
+  useEffect(() => {
     let disposed = false;
     remoteRequest.current++;
-    queued.current = [];
-    setQueuedCount(0);
-    setProgress(empty);
-    job.current = null;
-    setRemote([]);
     setRemoteSelected([]);
-    setRemoteBack([]);
-    setRemoteForward([]);
     setError("");
-    if (id)
-      void invoke<string>("remote_home", { id })
+    if (!id) {
+      for (const j of jobsRef.current) {
+        if (isActive(j)) {
+          autoPaused.current.add(j.id);
+          pauseJob(j);
+        }
+      }
+      return () => {
+        disposed = true;
+      };
+    }
+    const preferred = lastRemotePath.current || startupDirectory.trim();
+    const openHome = () =>
+      invoke<string>("remote_home", { id })
         .then((home) => {
           if (!disposed) void loadRemote(home, "none");
         })
         .catch((e) => {
           if (!disposed) setError(errorText(e));
         });
+    if (preferred) {
+      void invoke<RemoteDirectory>("list_remote", { id, path: preferred })
+        .then(() => {
+          if (!disposed) void loadRemote(preferred, "none");
+        })
+        .catch(() => {
+          if (!disposed) void openHome();
+        });
+    } else {
+      void openHome();
+    }
+    const resume = window.setTimeout(() => {
+      for (const j of jobsRef.current)
+        if (j.status === "paused" && autoPaused.current.delete(j.id))
+          resumeJob(j);
+      void pumpJobs();
+    }, 300);
     return () => {
       disposed = true;
-      if (job.current) void invoke("cancel_transfer", { jobId: job.current });
+      window.clearTimeout(resume);
     };
   }, [id]);
 
@@ -699,24 +969,11 @@ export default function FilesPane({
     setError("");
     const batch: Pending = { sources, destination: dest, upload };
     if (!confirmTransfers) {
-      void enqueueOrRun(batch, policy, verifyUploads);
+      enqueueJob(batch, policy, verifyUploads);
       return;
     }
     setPolicy("replace");
     setPending(batch);
-  }
-
-  async function enqueueOrRun(
-    batch: Pending,
-    selectedPolicy: "skip" | "replace",
-    verify: boolean,
-  ) {
-    if (job.current) {
-      queued.current.push({ batch, policy: selectedPolicy, verify });
-      setQueuedCount(queued.current.length);
-      return;
-    }
-    await executeBatch(batch, selectedPolicy, verify);
   }
 
   async function chooseUpload(directory = false) {
@@ -748,63 +1005,48 @@ export default function FilesPane({
     }
   }
 
-  async function startBatch() {
+  function startBatch() {
     if (!pending || !id) return;
     const nextBatch = pending;
     setPending(null);
-    await enqueueOrRun(nextBatch, policy, verifyUploads);
+    enqueueJob(nextBatch, policy, verifyUploads);
   }
 
-  async function executeBatch(
-    batch: Pending,
-    selectedPolicy: "skip" | "replace",
-    verify: boolean,
-  ) {
-    const sessionId = snapshot.current.id;
-    if (!sessionId) return;
-    const request = {
-      ...batch,
-      policy: selectedPolicy,
-      verify,
-      jobId: crypto.randomUUID(),
-    };
-    job.current = request.jobId;
-    let failed = false;
-    setTransfersVisible(true);
-    setProgress({ ...empty, status: "planning" });
-    const channel = new Channel<Progress>();
-    channel.onmessage = (value) => {
-      if (mounted.current && snapshot.current.id === sessionId)
-        setProgress(value);
-    };
+  async function copyChecksum(file: FileEntry, isLocal: boolean) {
+    setNotice(`Computing SHA-256 of “${file.name}”…`);
     try {
-      const result = await invoke<Progress>("transfer_batch", {
-        id: sessionId,
-        request,
-        progress: channel,
-      });
-      if (mounted.current && snapshot.current.id === sessionId)
-        setProgress(result);
+      const sum = await invoke<string>(
+        isLocal ? "local_checksum" : "remote_checksum",
+        isLocal ? { path: file.path } : { id, path: file.path },
+      );
+      await navigator.clipboard?.writeText(sum).catch(() => {});
+      setNotice(`SHA-256 of “${file.name}” copied: ${sum}`);
     } catch (e) {
-      failed = !errorText(e).includes("cancelled");
-      if (mounted.current && snapshot.current.id === sessionId) {
-        setError(errorText(e));
-        setProgress((p) => ({
-          ...p,
-          status: errorText(e).includes("cancelled") ? "cancelled" : "failed",
-        }));
-      }
-    } finally {
-      if (job.current !== request.jobId) return;
-      job.current = null;
-      if (mounted.current && snapshot.current.id === sessionId) {
-        void loadRemote(path, "none");
-        if (local) void loadLocal(local.path, "none");
-        if (failed) queued.current = [];
-        const next = queued.current.shift();
-        setQueuedCount(queued.current.length);
-        if (next) void executeBatch(next.batch, next.policy, next.verify);
-      }
+      setNotice("");
+      setError(errorText(e));
+    }
+  }
+
+  async function compareChecksum(file: FileEntry) {
+    try {
+      const chosen = await open({
+        multiple: false,
+        title: `Compare “${file.name}” with a local file`,
+      });
+      if (typeof chosen !== "string") return;
+      setNotice(`Comparing SHA-256 of “${file.name}”…`);
+      const [remoteSum, localSum] = await Promise.all([
+        invoke<string>("remote_checksum", { id, path: file.path }),
+        invoke<string>("local_checksum", { path: chosen }),
+      ]);
+      setNotice(
+        remoteSum === localSum
+          ? `SHA-256 verified: “${file.name}” and “${baseName(chosen)}” are identical.`
+          : `SHA-256 mismatch: “${file.name}” and “${baseName(chosen)}” differ.`,
+      );
+    } catch (e) {
+      setNotice("");
+      setError(errorText(e));
     }
   }
 
@@ -968,7 +1210,6 @@ export default function FilesPane({
     const entries = isLocal ? local?.entries || [] : remote;
     if (
       !selected.length ||
-      busy ||
       ((type === "rename" || type === "chmod") && selected.length !== 1)
     )
       return;
@@ -1176,9 +1417,19 @@ export default function FilesPane({
       setDragging(false);
       setDragPreview(null);
       if (id) {
-        void invoke("start_external_drag", { id, paths, roots }).catch((err) =>
-          setError(errorText(err)),
-        );
+        void invoke<ExternalDragResult>("start_external_drag", {
+          id,
+          paths,
+          roots,
+        })
+          .then((result) => {
+            // Dropped on an Explorer folder or the Desktop: download there
+            // with the regular engine so progress, resume and verification
+            // are visible in ShellDock.
+            if (result?.destination)
+              queueTransfer(paths, false, result.destination);
+          })
+          .catch((err) => setError(errorText(err)));
       }
       return;
     }
@@ -1425,13 +1676,52 @@ export default function FilesPane({
     );
   }
 
-  const transferRatio =
-    progress.totalBytes > 0
-      ? progress.completedBytes / progress.totalBytes
-      : progress.totalFiles > 0
-        ? (progress.completedFiles + progress.skippedFiles) /
-          progress.totalFiles
+  function jobRatio(p: Progress) {
+    const files =
+      p.totalFiles > 0
+        ? (p.completedFiles + p.skippedFiles + p.failedFiles) / p.totalFiles
         : 0;
+    if (p.totalBytes > 0) {
+      // Skipped files carry no bytes; blend so skips still move the bar.
+      return Math.min(1, Math.max(p.completedBytes / p.totalBytes, files));
+    }
+    return Math.min(1, files);
+  }
+
+  function jobTitle(job: TransferJob) {
+    const first = baseName(job.batch.sources[0] ?? "");
+    const more =
+      job.batch.sources.length > 1 ? ` +${job.batch.sources.length - 1}` : "";
+    return `${first}${more}`;
+  }
+
+  function jobStatusText(job: TransferJob) {
+    const p = job.progress;
+    switch (job.status) {
+      case "queued":
+        return "Queued";
+      case "paused":
+        return "Paused";
+      case "planning":
+        return p.totalFiles
+          ? `Scanning… ${p.totalFiles} files · ${bytes(p.totalBytes)}`
+          : "Scanning folders…";
+      case "reconnecting":
+        return p.message || "Connection lost — reconnecting…";
+      case "transferring":
+        return "Transferring";
+      case "cancelled":
+        return "Cancelled";
+      case "failed":
+        return "Failed";
+      case "completed":
+        if (p.completedFiles === 0 && p.skippedFiles > 0)
+          return "No files transferred — all items skipped";
+        return p.verification === "content"
+          ? "Completed · every byte verified on the server"
+          : "Completed · file sizes verified";
+    }
+  }
 
   return (
     <aside
@@ -1529,6 +1819,14 @@ export default function FilesPane({
           </button>
         </div>
       )}
+      {notice && (
+        <div role="status" className="file-notice">
+          <span>{notice}</span>
+          <button title="Dismiss" onClick={() => setNotice("")}>
+            <X size={13} />
+          </button>
+        </div>
+      )}
       <div className="file-browsers">
         {mode !== "remote" && (
           <section
@@ -1594,7 +1892,7 @@ export default function FilesPane({
               <span className="spacer" />
               <button
                 title="New local folder"
-                disabled={!local || busy}
+                disabled={!local}
                 onClick={() => {
                   setModalError("");
                   setOperation({
@@ -1710,14 +2008,14 @@ export default function FilesPane({
               </button>
               <button
                 title="Rename local item"
-                disabled={localSelected.length !== 1 || busy}
+                disabled={localSelected.length !== 1}
                 onClick={() => requestOperation("rename", true)}
               >
                 Rename
               </button>
               <button
                 title="Delete local items"
-                disabled={!localSelected.length || busy}
+                disabled={!localSelected.length}
                 onClick={() => requestOperation("delete", true)}
               >
                 <Trash2 size={13} />
@@ -1762,7 +2060,7 @@ export default function FilesPane({
               <span className="spacer" />
               <button
                 title="New remote file"
-                disabled={!id || busy}
+                disabled={!id}
                 onClick={() => {
                   setModalError("");
                   setOperation({
@@ -1776,7 +2074,7 @@ export default function FilesPane({
               </button>
               <button
                 title="New remote folder"
-                disabled={!id || busy}
+                disabled={!id}
                 onClick={() => {
                   setModalError("");
                   setOperation({
@@ -1903,8 +2201,7 @@ export default function FilesPane({
                 disabled={
                   !selectedRemote ||
                   selectedRemote.directory ||
-                  remoteSelected.length !== 1 ||
-                  busy
+                  remoteSelected.length !== 1
                 }
                 onClick={() => selectedRemote && openRemoteItem(selectedRemote)}
               >
@@ -1912,14 +2209,14 @@ export default function FilesPane({
               </button>
               <button
                 title="Rename remote item"
-                disabled={remoteSelected.length !== 1 || busy}
+                disabled={remoteSelected.length !== 1}
                 onClick={() => requestOperation("rename", false)}
               >
                 Rename
               </button>
               <button
                 title="Delete remote item"
-                disabled={!remoteSelected.length || busy}
+                disabled={!remoteSelected.length}
                 onClick={() => requestOperation("delete", false)}
               >
                 <Trash2 size={13} />
@@ -1948,79 +2245,157 @@ export default function FilesPane({
           {confirmTransfers ? "Ask" : "Instant"}
         </button>
         <span className="spacer" />
-        <button onClick={() => setTransfersVisible(!transfersVisible)}>
+        <button
+          aria-pressed={transfersVisible}
+          onClick={() => setTransfersVisible(!transfersVisible)}
+        >
           <Upload size={12} /> Transfers{busy ? " •" : ""}
           {queuedCount ? ` · ${queuedCount} queued` : ""}
         </button>
-        {queuedCount > 0 && (
-          <button
-            title="Clear queued transfers"
-            onClick={() => {
-              queued.current = [];
-              setQueuedCount(0);
-            }}
-          >
-            <X size={12} />
-          </button>
-        )}
       </div>
-      {transfersVisible && progress.status !== "idle" && (
-        <div className="batch-progress" role="status">
-          <div>
-            <strong>
-              {progress.status === "completed"
-                ? progress.completedFiles === 0 && progress.skippedFiles > 0
-                  ? "No files transferred — all items skipped"
-                  : progress.skippedFiles > 0
-                    ? "Transfer finished with skipped files"
-                    : verifyUploads
-                      ? "Transfer complete — verified"
-                      : "Transfer complete"
-                : progress.status === "cancelled"
-                  ? "Transfer cancelled"
-                  : progress.status === "failed"
-                    ? "Transfer failed"
-                    : progress.status === "planning"
-                      ? "Preparing transfer…"
-                      : progress.status === "verifying"
-                        ? "Verifying server contents…"
-                        : "Transferring…"}
-            </strong>
-            <span className="spacer" />
-            {busy ? (
-              <button
-                title="Cancel transfer"
-                onClick={() => {
-                  if (job.current)
-                    void invoke("cancel_transfer", {
-                      jobId: job.current,
-                    }).catch((e) => setError(errorText(e)));
-                }}
-              >
-                <X size={14} />
-              </button>
-            ) : (
-              <button
-                title="Dismiss transfer status"
-                onClick={() => setProgress(empty)}
-              >
-                <X size={14} />
-              </button>
-            )}
-          </div>
-          <progress max={1000} value={Math.round(transferRatio * 1000)} />
-          <div>
-            <span>
-              {progress.completedFiles} / {progress.totalFiles} files ·{" "}
-              {progress.skippedFiles} skipped
+      {transfersVisible && jobs.length > 0 && (
+        <div className="transfer-list" role="region" aria-label="Transfers">
+          <div className="transfer-list-header">
+            <strong>Transfers</strong>
+            <span className="muted small">
+              {busy ? "1 running" : "Idle"}
+              {queuedCount ? ` · ${queuedCount} queued` : ""}
             </span>
             <span className="spacer" />
-            {bytes(progress.completedBytes)} / {bytes(progress.totalBytes)}
-            {busy && progress.bytesPerSec
-              ? ` · ${bytes(progress.bytesPerSec)}/s`
-              : ""}
+            <button
+              disabled={!jobs.some(isFinished)}
+              onClick={clearFinishedJobs}
+            >
+              Clear finished
+            </button>
+            <button
+              title="Hide transfers"
+              onClick={() => setTransfersVisible(false)}
+            >
+              <X size={13} />
+            </button>
           </div>
-          <p title={progress.current}>{progress.current}</p>
+          {[...jobs].reverse().map((job) => {
+            const p = job.progress;
+            const running = isActive(job);
+            const remaining =
+              running && p.bytesPerSec > 0
+                ? duration((p.totalBytes - p.completedBytes) / p.bytesPerSec)
+                : "";
+            return (
+              <div
+                key={job.id}
+                className={`batch-progress job-${job.status}`}
+                role="status"
+                aria-label={`${job.batch.upload ? "Upload" : "Download"} ${jobTitle(job)}`}
+              >
+                <div>
+                  {job.batch.upload ? (
+                    <ArrowUp size={13} />
+                  ) : (
+                    <ArrowDown size={13} />
+                  )}
+                  <strong title={job.batch.sources.join("\n")}>
+                    {jobTitle(job)}
+                  </strong>
+                  <span
+                    className="muted small job-destination"
+                    title={job.batch.destination}
+                  >
+                    → {job.batch.destination}
+                  </span>
+                  <span className="spacer" />
+                  {running && (
+                    <button
+                      title="Pause transfer"
+                      onClick={() => pauseJob(job)}
+                    >
+                      <Pause size={13} />
+                    </button>
+                  )}
+                  {job.status === "queued" && (
+                    <button
+                      title="Pause transfer"
+                      onClick={() => pauseJob(job)}
+                    >
+                      <Pause size={13} />
+                    </button>
+                  )}
+                  {job.status === "paused" && (
+                    <button
+                      title="Resume transfer"
+                      disabled={!id}
+                      onClick={() => resumeJob(job)}
+                    >
+                      <Play size={13} />
+                    </button>
+                  )}
+                  {(job.status === "failed" || job.status === "cancelled") && (
+                    <button
+                      title="Retry (finished files are skipped)"
+                      disabled={!id}
+                      onClick={() => resumeJob(job)}
+                    >
+                      <RotateCcw size={13} />
+                    </button>
+                  )}
+                  {running ||
+                  job.status === "queued" ||
+                  job.status === "paused" ? (
+                    <button
+                      title="Cancel transfer"
+                      onClick={() => cancelJob(job)}
+                    >
+                      <X size={14} />
+                    </button>
+                  ) : (
+                    <button
+                      title="Remove from list"
+                      onClick={() => removeJob(job)}
+                    >
+                      <X size={14} />
+                    </button>
+                  )}
+                </div>
+                <div className="job-status-line">
+                  <span>{jobStatusText(job)}</span>
+                </div>
+                {job.status !== "queued" && (
+                  <progress max={1000} value={Math.round(jobRatio(p) * 1000)} />
+                )}
+                {(p.totalFiles > 0 || running) && (
+                  <div>
+                    <span>
+                      {p.completedFiles} / {p.totalFiles} files
+                      {p.skippedFiles ? ` · ${p.skippedFiles} skipped` : ""}
+                      {p.failedFiles ? ` · ${p.failedFiles} failed` : ""}
+                    </span>
+                    <span className="spacer" />
+                    {bytes(p.completedBytes)} / {bytes(p.totalBytes)}
+                    {running && p.bytesPerSec
+                      ? ` · ${bytes(p.bytesPerSec)}/s`
+                      : ""}
+                    {remaining ? ` · ${remaining} left` : ""}
+                  </div>
+                )}
+                {running && p.current && <p title={p.current}>{p.current}</p>}
+                {job.error && <p className="job-error">{job.error}</p>}
+                {!running && p.errors.length > 0 && (
+                  <details className="job-errors">
+                    <summary>
+                      {p.errors.length} problem
+                      {p.errors.length === 1 ? "" : "s"}
+                    </summary>
+                    <ul>
+                      {p.errors.map((message, index) => (
+                        <li key={index}>{message}</li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
       {dragPreview && (
@@ -2095,10 +2470,21 @@ export default function FilesPane({
                   >
                     <Copy size={13} /> Copy Path
                   </button>
+                  {!contextMenu.file.directory && (
+                    <button
+                      role="menuitem"
+                      onClick={() => {
+                        void copyChecksum(contextMenu.file!, true);
+                        setContextMenu(null);
+                      }}
+                    >
+                      <Hash size={13} /> Copy SHA-256
+                    </button>
+                  )}
                   <hr />
                   <button
                     role="menuitem"
-                    disabled={localSelected.length !== 1 || busy}
+                    disabled={localSelected.length !== 1}
                     onClick={() => {
                       requestOperation("rename", true, [
                         contextMenu.file!.path,
@@ -2111,7 +2497,6 @@ export default function FilesPane({
                   <button
                     role="menuitem"
                     className="danger-item"
-                    disabled={busy}
                     onClick={() => {
                       requestOperation(
                         "delete",
@@ -2131,7 +2516,7 @@ export default function FilesPane({
                 <>
                   <button
                     role="menuitem"
-                    disabled={!local || busy}
+                    disabled={!local}
                     onClick={() => {
                       setModalError("");
                       setOperation({
@@ -2237,9 +2622,31 @@ export default function FilesPane({
                   >
                     <Copy size={13} /> Copy Path
                   </button>
+                  {!contextMenu.file.directory && (
+                    <>
+                      <button
+                        role="menuitem"
+                        onClick={() => {
+                          void copyChecksum(contextMenu.file!, false);
+                          setContextMenu(null);
+                        }}
+                      >
+                        <Hash size={13} /> Copy SHA-256
+                      </button>
+                      <button
+                        role="menuitem"
+                        onClick={() => {
+                          void compareChecksum(contextMenu.file!);
+                          setContextMenu(null);
+                        }}
+                      >
+                        <Hash size={13} /> Compare with Local File…
+                      </button>
+                    </>
+                  )}
                   <button
                     role="menuitem"
-                    disabled={remoteSelected.length !== 1 || busy}
+                    disabled={remoteSelected.length !== 1}
                     onClick={() => {
                       requestOperation("chmod", false, [
                         contextMenu.file!.path,
@@ -2252,7 +2659,7 @@ export default function FilesPane({
                   <hr />
                   <button
                     role="menuitem"
-                    disabled={remoteSelected.length !== 1 || busy}
+                    disabled={remoteSelected.length !== 1}
                     onClick={() => {
                       requestOperation("rename", false, [
                         contextMenu.file!.path,
@@ -2265,7 +2672,6 @@ export default function FilesPane({
                   <button
                     role="menuitem"
                     className="danger-item"
-                    disabled={busy}
                     onClick={() => {
                       requestOperation(
                         "delete",
@@ -2285,7 +2691,7 @@ export default function FilesPane({
                 <>
                   <button
                     role="menuitem"
-                    disabled={!id || busy}
+                    disabled={!id}
                     onClick={() => {
                       setModalError("");
                       setOperation({
@@ -2300,7 +2706,7 @@ export default function FilesPane({
                   </button>
                   <button
                     role="menuitem"
-                    disabled={!id || busy}
+                    disabled={!id}
                     onClick={() => {
                       setModalError("");
                       setOperation({
@@ -2346,7 +2752,7 @@ export default function FilesPane({
             aria-label="Confirm transfer"
             onSubmit={(e) => {
               e.preventDefault();
-              void startBatch();
+              startBatch();
             }}
           >
             <h2>
@@ -2377,6 +2783,9 @@ export default function FilesPane({
               >
                 <option value="skip">Skip existing files</option>
                 <option value="replace">Replace existing files</option>
+                <option value="different">
+                  Replace only if the size differs
+                </option>
               </select>
             </label>
             {pending.upload && (
@@ -2386,9 +2795,14 @@ export default function FilesPane({
                   checked={verifyUploads}
                   onChange={(e) => setVerifyUploads(e.target.checked)}
                 />{" "}
-                Verify uploaded bytes after transfer (slower)
+                Re-read and compare every uploaded byte (slower)
               </label>
             )}
+            <p className="muted small">
+              Every file is checked against its expected size. Interrupted
+              connections are re-established and the file continues where it
+              stopped.
+            </p>
             <ul className="transfer-sources">
               {pending.sources.map((source) => (
                 <li key={source}>{source}</li>

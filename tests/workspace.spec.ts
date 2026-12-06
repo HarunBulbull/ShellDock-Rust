@@ -84,7 +84,14 @@ async function mockDesktop(page: Page) {
             (window as any).__trustedFp = args.fingerprint;
             return;
           }
-          if (cmd === "connect") return `session-${++seq}`;
+          if (cmd === "connect") {
+            ((window as any).__outputs ??= []).push(args.output);
+            if ((window as any).__failConnect) {
+              (window as any).__failConnect--;
+              throw new Error("Unable to reach 127.0.0.1:2222: refused");
+            }
+            return args.sessionId ?? `session-${++seq}`;
+          }
           if (cmd === "remote_home") return "/home/tester";
           if (cmd === "list_remote")
             return {
@@ -146,6 +153,12 @@ async function mockDesktop(page: Page) {
             return { deleted: args.paths, failed: [] };
           }
           if (cmd === "transfer_batch") {
+            if ((window as any).__failTransfer) {
+              (window as any).__failTransfer--;
+              throw new Error(
+                "1 of 2 files failed. /srv/a.txt: Permission denied",
+              );
+            }
             const result = {
               completedBytes: 2400,
               totalBytes: 2400,
@@ -170,7 +183,13 @@ async function mockDesktop(page: Page) {
             args.progress.onmessage(result);
             return result;
           }
-          if (cmd === "start_external_drag") return true;
+          if (cmd === "start_external_drag")
+            return (
+              (window as any).__dragResult ?? {
+                dropped: false,
+                destination: null,
+              }
+            );
           if (cmd === "save_connection") {
             if ((window as any).__failSave)
               throw new Error("Save validation failed");
@@ -233,7 +252,7 @@ test("queued uploads survive switching away from the session tab", async ({
   await local.getByRole("option", { name: /alpha.txt/ }).click();
   await page.getByRole("button", { name: "Upload selection" }).click();
   await page.getByRole("button", { name: "Start upload" }).click();
-  await expect(page.getByText("Transferring…")).toBeVisible();
+  await expect(page.getByText("Transferring", { exact: true })).toBeVisible();
   await local.getByRole("option", { name: /beta.txt/ }).click();
   await page.getByRole("button", { name: "Upload selection" }).click();
   await page.getByRole("button", { name: "Start upload" }).click();
@@ -274,7 +293,7 @@ test("queued uploads survive switching away from the session tab", async ({
       ),
     )
     .toBe(2);
-  await expect(page.getByText("Transfer complete")).toBeVisible();
+  await expect(page.getByText(/^Completed ·/).first()).toBeVisible();
 });
 test("native-style split panels, explicit host trust and independent tabs", async ({
   page,
@@ -354,7 +373,7 @@ test("Ctrl selection uploads a batch to the current remote directory", async ({
     page.getByRole("heading", { name: "Upload 2 items" }),
   ).toBeVisible();
   await page.getByRole("button", { name: "Start upload" }).click();
-  await expect(page.getByText("Transfer complete")).toBeVisible();
+  await expect(page.getByText(/^Completed ·/).first()).toBeVisible();
   const request = await page.evaluate(
     () =>
       (window as any).__commands.find((c: any) => c.cmd === "transfer_batch")
@@ -392,7 +411,7 @@ test("Explorer native drop accepts multiple paths and targets the hovered folder
     .getByRole("combobox", { name: "Conflict policy" })
     .selectOption("replace");
   await page.getByRole("button", { name: "Start upload" }).click();
-  await expect(page.getByText("Transfer complete")).toBeVisible();
+  await expect(page.getByText(/^Completed ·/).first()).toBeVisible();
   const request = await page.evaluate(
     () =>
       (window as any).__commands.find((c: any) => c.cmd === "transfer_batch")
@@ -446,7 +465,7 @@ test("remote multi-selection downloads into the visible local folder", async ({
     "C:\\Users\\tester\\Desktop",
   );
   await page.getByRole("button", { name: "Start download" }).click();
-  await expect(page.getByText("Transfer complete")).toBeVisible();
+  await expect(page.getByText(/^Completed ·/).first()).toBeVisible();
   const request = await page.evaluate(
     () =>
       (window as any).__commands.find((c: any) => c.cmd === "transfer_batch")
@@ -552,9 +571,7 @@ test("skipped uploads never claim files were transferred", async ({ page }) => {
   await expect(
     page.getByText("No files transferred — all items skipped"),
   ).toBeVisible();
-  await expect(
-    page.getByText("Transfer complete", { exact: false }),
-  ).toHaveCount(0);
+  await expect(page.getByText(/^Completed ·/)).toHaveCount(0);
 });
 
 test("auto-connects on double-click when credential is saved and focuses existing tab", async ({
@@ -755,4 +772,136 @@ test("sidebar online indicator stays a 6px dot and remote folders trigger extern
   await expect(page.locator(".file-error")).toContainText(
     "Simulated async drag failure",
   );
+});
+
+test("downloads report size verification, never byte verification", async ({
+  page,
+}) => {
+  await mockDesktop(page);
+  await page.goto("/");
+  await connect(page);
+  await page
+    .getByRole("listbox", { name: "Remote directory" })
+    .getByRole("option", { name: /hello.txt/ })
+    .click();
+  await page.getByRole("button", { name: "Download selection" }).click();
+  await page.getByRole("button", { name: "Start download" }).click();
+  await expect(page.getByText("Completed · file sizes verified")).toBeVisible();
+  await expect(page.getByText(/every byte verified/)).toHaveCount(0);
+});
+
+test("dropping remote items on an Explorer folder downloads there with in-app progress", async ({
+  page,
+}) => {
+  await mockDesktop(page);
+  await page.addInitScript(() => {
+    (window as any).__dragResult = {
+      dropped: true,
+      destination: "C:\\Users\\tester\\Downloads",
+    };
+  });
+  await page.goto("/");
+  await connect(page);
+  const remote = page.getByRole("listbox", { name: "Remote directory" });
+  const folderRow = remote.getByRole("option", { name: /uploads/ });
+  const rowBox = (await folderRow.boundingBox())!;
+  const winWidth = await page.evaluate(() => window.innerWidth);
+  await page.mouse.move(rowBox.x + 20, rowBox.y + rowBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(rowBox.x + 40, rowBox.y + rowBox.height / 2, {
+    steps: 4,
+  });
+  await page.mouse.move(winWidth + 10, rowBox.y + rowBox.height / 2, {
+    steps: 4,
+  });
+  await page.mouse.up();
+  await expect(
+    page.getByRole("dialog", { name: "Confirm transfer" }),
+  ).toBeVisible();
+  await expect(page.getByLabel("Destination")).toHaveValue(
+    "C:\\Users\\tester\\Downloads",
+  );
+  await page.getByRole("button", { name: "Start download" }).click();
+  await expect(page.getByText(/^Completed ·/).first()).toBeVisible();
+  const request = await page.evaluate(
+    () =>
+      (window as any).__commands.find((c: any) => c.cmd === "transfer_batch")
+        .args.request,
+  );
+  expect(request.upload).toBe(false);
+  expect(request.sources).toEqual(["/home/tester/uploads"]);
+  expect(request.destination).toBe("C:\\Users\\tester\\Downloads");
+});
+
+test("a lost connection reconnects automatically on the same workspace", async ({
+  page,
+}) => {
+  await mockDesktop(page);
+  await page.goto("/");
+  await connect(page);
+  const first = await page.evaluate(
+    () =>
+      (window as any).__commands.filter((c: any) => c.cmd === "connect").length,
+  );
+  await page.evaluate(() => {
+    (window as any).__failConnect = 1;
+    const outputs = (window as any).__outputs;
+    const output = outputs[outputs.length - 1];
+    output.onmessage({
+      kind: "error",
+      data: "The connection to the server was lost.",
+    });
+    output.onmessage({
+      kind: "closed",
+      data: { reason: "lost", exitStatus: null, signal: null },
+    });
+  });
+  await expect(page.getByText(/Reconnecting in \d+s/)).toBeVisible();
+  await expect(page.getByText("1 active sessions")).toBeVisible({
+    timeout: 15000,
+  });
+  const connects = await page.evaluate(() =>
+    (window as any).__commands
+      .filter((c: any) => c.cmd === "connect")
+      .map((c: any) => c.args.sessionId),
+  );
+  // One failed retry, then success; both reuse the original workspace id so
+  // SFTP browsing and transfers are not interrupted.
+  expect(connects.length).toBe(first + 2);
+  expect(connects[first]).toMatch(/^session-/);
+  expect(connects[first + 1]).toBe(connects[first]);
+  expect(
+    await page.evaluate(() =>
+      (window as any).__commands.some((c: any) => c.cmd === "disconnect"),
+    ),
+  ).toBe(false);
+});
+
+test("a failed transfer keeps the queue and can be retried", async ({
+  page,
+}) => {
+  await mockDesktop(page);
+  await page.goto("/");
+  await connect(page);
+  await page.evaluate(() => ((window as any).__failTransfer = 1));
+  const local = page.getByRole("listbox", { name: "Local directory" });
+  await local.getByRole("option", { name: /alpha.txt/ }).click();
+  await page.getByRole("button", { name: "Upload selection" }).click();
+  await page.getByRole("button", { name: "Start upload" }).click();
+  await local.getByRole("option", { name: /beta.txt/ }).click();
+  await page.getByRole("button", { name: "Upload selection" }).click();
+  await page.getByRole("button", { name: "Start upload" }).click();
+  await expect(page.getByText("Failed", { exact: true })).toBeVisible();
+  await expect(page.getByText(/Permission denied/).first()).toBeVisible();
+  await expect(page.getByText(/^Completed ·/)).toHaveCount(1);
+  await page
+    .getByRole("button", { name: "Retry (finished files are skipped)" })
+    .click();
+  await expect(page.getByText(/^Completed ·/)).toHaveCount(2);
+  const policies = await page.evaluate(() =>
+    (window as any).__commands
+      .filter((c: any) => c.cmd === "transfer_batch")
+      .map((c: any) => c.args.request.policy),
+  );
+  expect(policies).toEqual(["replace", "replace", "different"]);
 });

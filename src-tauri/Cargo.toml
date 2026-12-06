@@ -1,6 +1,6 @@
 [package]
 name = "shelldock"
-version = "0.2.3"
+version = "0.3.0"
 description = "SSH and SFTP workspace for Windows"
 authors = ["Harun Bulbul"]
 edition = "2021"
@@ -24,6 +24,7 @@ base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
 keyring = { version = "3", features = ["windows-native"] }
 zeroize = "1"
+socket2 = { version = "0.6", features = ["all"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.62"
@@ -38,6 +39,8 @@ windows = { version = "0.62", features = [
   "Win32_System_Memory",
   "Win32_System_Ole",
   "Win32_System_SystemServices",
+  "Win32_System_Variant",
+  "Win32_UI_Accessibility",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",

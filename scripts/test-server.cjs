@@ -27,6 +27,15 @@ if (process.argv[3])
 const allowedClientKeys = [publicKey, utils.parseKey(modernHost.private)];
 const files = new Map([["/hello.txt", Buffer.from("Hello from SFTP\n")]]);
 const directories = new Set(["/"]);
+// Fault injection: abruptly drop the TCP connection once while a large file
+// is read (/__drop_once.bin) or written (anything under /dropzone/) past 1 MiB.
+const dropped = new Set();
+function dropOnce(client, key) {
+  if (dropped.has(key)) return false;
+  dropped.add(key);
+  setImmediate(() => (client._sock ? client._sock.destroy() : client.end()));
+  return true;
+}
 // ssh2's server does not implement DH group exchange. Advertise only implemented
 // modern exchanges so this fixture does not negotiate an unusable server method.
 const server = new Server(
@@ -159,6 +168,12 @@ const server = new Server(
             const data = files.get(h?.path);
             if (!data) return sftp.status(id, STATUS_CODE.FAILURE);
             if (offset >= data.length) return sftp.status(id, STATUS_CODE.EOF);
+            if (
+              h.path === "/__drop_once.bin" &&
+              offset >= 1048576 &&
+              dropOnce(client, "read")
+            )
+              return;
             // Simulate a server that acknowledges writes but returns old/wrong bytes.
             if (h.path === "/__corrupt_upload.txt")
               return sftp.data(
@@ -170,6 +185,12 @@ const server = new Server(
           sftp.on("WRITE", (id, handle, offset, data) => {
             const h = handles.get(handle.readUInt32BE());
             if (!h) return sftp.status(id, STATUS_CODE.FAILURE);
+            if (
+              h.path.startsWith("/dropzone/") &&
+              offset >= 1048576 &&
+              dropOnce(client, "write")
+            )
+              return;
             const before = files.get(h.path);
             const next = Buffer.alloc(
               Math.max(before.length, offset + data.length),

@@ -7,18 +7,18 @@
 
 Sunucularınızı, SSH oturumlarınızı ve yerel/uzak dosyalarınızı tek çalışma alanında yönetin. Orijinal ShellDock düzenindeki sunucu listesi, terminal ve Remote / Local / Both dosya panelleri Windows için uyarlandı.
 
-**v0.2.3 bir geliştirme önizlemesidir.** Kayıtlı şifreyle tek tıkla/çift tıklamayla otomatik bağlanma, çift yönlü sürükle-bırak, sınırsız/asenkron Windows Masaüstü/Explorer dışa sürükleme, MobaXterm tarzı indirmeden uzaktan dosya düzenleme ve özyinelemeli toplu uzak silme içerir; macOS sürümüyle tam özellik eşitliği henüz sağlanmadı. [Eksikler ve yol haritası](docs/PARITY.md).
+**v0.3.0 bir geliştirme önizlemesidir.** Kopan bağlantılarda otomatik yeniden bağlanma, kesintide kaldığı bayttan devam eden paralel transferler, Explorer/Masaüstüne bırakılan klasörler için uygulama içi ilerleme, duraklat/sürdür/yeniden dene, SHA-256 doğrulama, ayarlar ve oturum geri yükleme içerir. Ayrıntılar: [v0.3.0 sürüm notları](docs/RELEASE_NOTES_v0.3.0.md). macOS sürümüyle tam özellik eşitliği henüz sağlanmadı: [eksikler ve yol haritası](docs/PARITY.md).
 
 ## Windows için indir
 
 | Paket                                     | İndirme                                                                                                                                    |
 | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| Windows x64 kurulum dosyası               | [ShellDock_0.2.3_x64-setup.exe](https://github.com/HarunBulbull/ShellDock-Rust/releases/download/v0.2.3/ShellDock_0.2.3_x64-setup.exe)     |
-| Taşınabilir paket — uygulama ve lisanslar | [ShellDock_0.2.3_windows-x64.zip](https://github.com/HarunBulbull/ShellDock-Rust/releases/download/v0.2.3/ShellDock_0.2.3_windows-x64.zip) |
-| Doğrudan çalıştırılabilir uygulama        | [ShellDock_0.2.3_windows-x64.exe](https://github.com/HarunBulbull/ShellDock-Rust/releases/download/v0.2.3/ShellDock_0.2.3_windows-x64.exe) |
-| SHA-256 doğrulama değerleri               | [SHA256SUMS.txt](https://github.com/HarunBulbull/ShellDock-Rust/releases/download/v0.2.3/SHA256SUMS.txt)                                   |
+| Windows x64 kurulum dosyası               | [ShellDock_0.3.0_x64-setup.exe](https://github.com/HarunBulbull/ShellDock-Rust/releases/download/v0.3.0/ShellDock_0.3.0_x64-setup.exe)     |
+| Taşınabilir paket — uygulama ve lisanslar | [ShellDock_0.3.0_windows-x64.zip](https://github.com/HarunBulbull/ShellDock-Rust/releases/download/v0.3.0/ShellDock_0.3.0_windows-x64.zip) |
+| Doğrudan çalıştırılabilir uygulama        | [ShellDock_0.3.0_windows-x64.exe](https://github.com/HarunBulbull/ShellDock-Rust/releases/download/v0.3.0/ShellDock_0.3.0_windows-x64.exe) |
+| SHA-256 doğrulama değerleri               | [SHA256SUMS.txt](https://github.com/HarunBulbull/ShellDock-Rust/releases/download/v0.3.0/SHA256SUMS.txt)                                   |
 
-[Sürüm notları ve tüm dosyalar](https://github.com/HarunBulbull/ShellDock-Rust/releases/tag/v0.2.3)
+[Sürüm notları ve tüm dosyalar](https://github.com/HarunBulbull/ShellDock-Rust/releases/tag/v0.3.0)
 
 Windows 10/11 x64 ve Microsoft Edge WebView2 Runtime gerekir. Hazır paketleri kullanmak için Rust, Node.js, Perl veya Visual Studio kurmanız gerekmez. Taşınabilir ZIP'i bir klasöre çıkarıp `ShellDock.exe` dosyasını açabilirsiniz.
 
@@ -26,7 +26,7 @@ Dosyalar kod imzalı değildir. Dosya transferleri geçici hedef kullanır; değ
 
 ![Windows uygulamasının gerçek WebView2 ekranı](docs/screenshots/windows-files-native.png)
 
-Gerçek WebView2 dosya yöneticisi, SFTP havuzu ve uzaktan editör akışı yalıtılmış profilde otomatik testten geçti. Test kapsamı ve sınırlar: [v0.2.3 doğrulama kaydı](docs/VALIDATION_v0.2.3.md).
+Test kapsamı ve sınırlar: [v0.3.0 doğrulama kaydı](docs/VALIDATION_v0.3.0.md).
 
 ## Kaynaktan geliştirme
 
@@ -61,7 +61,8 @@ Adres: `http://127.0.0.1:1420`. Tarayıcı önizlemesi SSH bağlantısı kuramaz
 ## İşlevler
 
 - Sunucu oluşturma, düzenleme, silme; katlanabilir gruplar, favoriler, notlar, arama, Test Connection ve `Ctrl+Shift+N` Quick Connect.
-- Bağımsız SSH sekmeleri (düz çift tıklamada mevcut sekmeye odak, `Shift + çift tıklama` ile yeni sekme); xterm.js, UTF-8, `Ctrl+C`/`Ctrl+Shift+V` akıllı pano, font ölçekleme (`Ctrl++`/`-`/`0`), bağlantı kopmasında çıktıyı koruyan reconnect çubuğu ve terminal araması (`Ctrl+F`).
+- Bağımsız SSH sekmeleri (düz çift tıklamada mevcut sekmeye odak, `Shift + çift tıklama` ile yeni sekme); xterm.js, UTF-8, `Ctrl+C`/`Ctrl+Shift+V` akıllı pano, font ölçekleme (`Ctrl++`/`-`/`0`) ve terminal araması (`Ctrl+F`).
+- Bağlantı koptuğunda geri sayımlı otomatik yeniden bağlanma (ağ geri gelince anında); oturum kimliği kabuktan bağımsız olduğundan dosya paneli ve transferler yeniden bağlanmadan etkilenmez. Sekme noktaları bağlı / yeniden bağlanıyor / koptu durumunu gösterir. Önceki sekmeler açılışta geri yüklenir.
 - Parola, özel anahtar ve SSH agent kimlik doğrulama yolları; kayıtlı şifre veya anahtar/agent varsa çift tıklamada otomatik bağlanma.
 - SHA-256 host anahtarı karşılaştırması; bilinmeyen/değişen anahtarlarda açık kullanıcı kararı.
 - Varsayılan olarak açık Windows Credential Manager parola saklama; bağlantı düzenleyiciden parola tanımlama/temizleme.
@@ -69,8 +70,11 @@ Adres: `http://127.0.0.1:1420`. Tarayıcı önizlemesi SSH bağlantısı kuramaz
 - Yerel dosya/klasör açma, kopyalama, silme, yeniden adlandırma; sürücü/kısayol seçicisi, Geri/İleri geçmişi, `Name`/`Size`/`Modified` sıralama ve her iki panelde `Delete`, `F2`, sağ tık menüsü, harfle seçim.
 - Remote / Local / Both görünümü, yerel klasör gezinmesi, filtre, gizli dosyalar ve Ctrl/Shift çoklu seçimi.
 - Explorer’dan yerel/uzak panele sürükle-bırak, iki yönlü Local ↔ Remote sürükleme ve uzak panelden Windows Explorer/Masaüstüne dışa sürükleme (`DoDragDrop`).
-- İç içe/boş klasörleri koruyan toplu yükleme ve indirme, klasör birleştirme, Skip / Replace seçimi.
-- Varsayılan Replace; isteğe bağlı yükleme sonrası bayt bayt doğrulama ve hız/byte ilerlemesi.
+- İç içe/boş klasörleri koruyan toplu yükleme ve indirme, klasör birleştirme, Skip / Replace / “yalnızca boyut farklıysa” seçimi.
+- Kopmada yeniden bağlanıp kaldığı bayttan devam eden, varsayılan 4 paralel bağlantılı transfer motoru; her dosyada boyut doğrulaması, isteğe bağlı bayt bayt yükleme doğrulaması.
+- Transfer listesi: iş başına ilerleme, hız, kalan süre, duraklat / sürdür / yeniden dene / iptal ve dosya bazlı sorun listesi.
+- Uzak panelden Explorer klasörüne veya Masaüstüne bırakılan öğeler ShellDock motoruyla, görünür ilerlemeyle indirilir.
+- Uzak/yerel dosyalar için SHA-256 kopyalama ve uzak–yerel karşılaştırma.
 - MobaXterm tarzı indirmeden uzaktan dosya düzenleme: oturum içi sekmeli/split CodeMirror 6 editörü (sözdizimi renklendirme, `Tab` girintisi, `Ctrl+F`/`Ctrl+H`, `Ctrl+S` kaydetme, `mtime` çakışma kontrolü, >2 MB baştan/sondan önizleme) ve harici uygulamada açıp otomatik eşitleme.
 
 Loopback protokol testleri Windows üzerinde parola, şifreli RSA anahtarı, OpenSSH Ed25519 özel anahtarı, Ed25519 host anahtarı, PTY ve SFTP işlemlerini doğrular. Bu testler gerçek üretim sunucusu, MFA, uzun oturum veya Windows SSH agent uyumluluğu garantisi vermez.
@@ -86,9 +90,9 @@ npm.cmd run tauri build
 npm.cmd run test:desktop
 ```
 
-- TypeScript/Vite üretim derlemesi ve 14 Playwright testi yerelde geçti.
+- TypeScript/Vite üretim derlemesi ve 18 Playwright testi yerelde geçti.
 - Playwright gerçek Chromium kullanır; masaüstü IPC'sini taklit ederek otomatik bağlanma, çift yönlü sürükleme, dışa sürükleme tetiklemesi, kenar çubuğu durum göstergesi, toplu silme, CodeMirror uzaktan düzenleyici, sekme odaklama ve grup katlamayı denetler. Bu, gerçek SSH taşıma testi değildir.
-- 12 Rust testi Windows üzerinde geçti: bağlantı doğrulama, kalıcılık, credential saklama/okuma/silme, yerel/uzak rekürsif silme, 2.200+ öğeli klasör ağacı + >2 MB akışlı indirme, Windows Shell `IDropTarget` + MTA asenkron dışa bırakma testi ve geçici loopback sunucusuyla gerçek SSH/SFTP protokol testi dahil.
+- 12 Rust testi Windows üzerinde geçti: bağlantı doğrulama, kalıcılık, credential saklama/okuma/silme, yerel/uzak rekürsif silme, 2.200+ öğeli klasör ağacının paralel indirmesi, **transfer ortasında TCP kopmasından sonra yeniden bağlanıp devam eden indirme ve yükleme**, Windows Shell `IDropTarget` + MTA asenkron dışa bırakma testi ve geçici loopback sunucusuyla gerçek SSH/SFTP protokol testi dahil.
 - Clippy `--all-targets -- -D warnings` kontrolü geçti.
 - Ayrı, geçici uygulama profilinde gerçek WebView2 + Rust IPC ile `smoke-files.cjs` akışı doğrulanır; gerçek masaüstünde fiziksel fareyle Windows Explorer penceresine sürükle-bırak ayrıca elle denenmelidir.
 - Test sunucusu yalnızca `127.0.0.1` üzerinde rastgele portta, geçici RSA/Ed25519 anahtarları ve bellekte dosyalarla çalışır; gerçek sunucu olarak kullanılmaz.
@@ -98,20 +102,21 @@ Başarılı paketleme sonrasında kurulum dosyası `src-tauri/target/release/bun
 
 ## Sınırlar ve sonraki işler
 
-Duraklatma/devam ve kalıcı transfer kuyruğu, senkronizasyon, SHA-256 dosya doğrulama, sunucular arası kopya, oturum restorasyonu ve Windows Explorer bağlam menüsü entegrasyonu henüz eklenmedi. Ayrıntılı karşılaştırma: [özellik eşitliği planı](docs/PARITY.md).
+Uygulama kapatıldıktan sonra da süren kalıcı transfer kuyruğu, klasör karşılaştırma/senkronizasyon, sunucular arası kopya, ayrı pencereye sekme ayırma, komut paleti ve Windows Explorer bağlam menüsü entegrasyonu henüz eklenmedi. Ayrıntılı karşılaştırma: [özellik eşitliği planı](docs/PARITY.md).
 
 Normal transfer hatası/iptalinde geçici hedef temizlenir; zorla kapanma veya temizlik hatasında kalabilir. Uzak Replace, SFTP v3 uyumluluğu için `.part` yedekle–yeniden adlandır–geri al yöntemini kullanır; SFTP bağlantısı oturum başına havuzlanır (`PooledSftp`), sembolik bağ dizinlerine inilmez ve MFA/keyboard-interactive desteği yoktur.
 
 ## Kod yapısı
 
-- `src/App.tsx`: bağlantılar, tek sekme odaklama, Quick Connect, oturum içi düzenleyici sekmeleri ve çalışma alanı.
-- `src/TerminalPane.tsx`: terminal yaşam döngüsü, otomatik bağlanma, reconnect çubuğu ve host anahtarı diyaloğu.
-- `src/FilesPane.tsx`: çift yönlü sürükle-bırak, bağlam menüleri, toplu silme ve SFTP dosya gezgini.
+- `src/App.tsx`: bağlantılar, tek sekme odaklama, Quick Connect, ayarlar, oturum geri yükleme, oturum içi düzenleyici sekmeleri ve çalışma alanı.
+- `src/settings.ts`: kullanıcı tercihleri (yeniden bağlanma, keepalive, zaman aşımı, paralel transfer).
+- `src/TerminalPane.tsx`: terminal yaşam döngüsü, otomatik bağlanma, geri sayımlı otomatik yeniden bağlanma ve host anahtarı diyaloğu.
+- `src/FilesPane.tsx`: transfer iş listesi, çift yönlü sürükle-bırak, bağlam menüleri, SHA-256, toplu silme ve SFTP dosya gezgini.
 - `src/RemoteEditor.tsx`: CodeMirror 6 tabanlı indirmeden uzaktan dosya okuma/düzenleme paneli.
 - `src-tauri/src/lib.rs`: Rust bağlantı, el sıkışma önbelleği, güven, kimlik bilgileri ve SSH PTY işçileri.
 - `src-tauri/src/sftp.rs`: oturum başına havuzlanmış SFTP (`PooledSftp`), özyinelemeli toplu silme, uzaktan okuma/yazma çakışma kontrolü ve harici düzenleyici izleyicisi.
-- `src-tauri/src/files.rs`: yerel gezgin, kopyalama, rekürsif transfer planı, staging ve iptal.
-- `src-tauri/src/drag_out.rs`: sürücü/kısayol listeleme, yerel dosya açma ve Win32 OLE `DoDragDrop`.
+- `src-tauri/src/files.rs`: yerel gezgin, kopyalama, rekürsif transfer planı, yeniden bağlanıp devam eden paralel transfer motoru, staging, doğrulama ve iptal.
+- `src-tauri/src/drag_out.rs`: sürücü/kısayol listeleme, yerel dosya açma, Win32 OLE `DoDragDrop` ve Explorer/Masaüstü bırakma hedefi çözümlemesi.
 - `src/workspace.css`: orijinal uygulamanın kompakt çalışma alanına göre arayüz düzeni.
 - `src-tauri/capabilities/default.json`: Tauri yetenekleri.
 - `scripts/test-server.cjs`: yalıtılmış test sunucusu.

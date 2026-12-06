@@ -1,4 +1,4 @@
-use crate::{authenticate, blocking, context, err, sftp::PooledSftp, Backend, Context, Result};
+use crate::{blocking, context, err, sftp::PooledSftp, Backend, Context, Result};
 use serde::{Deserialize, Serialize};
 use ssh2::{FileStat, Sftp};
 use std::{
@@ -293,6 +293,17 @@ fn build_root_entries(
     Ok(root_entries)
 }
 
+/// Outcome of a drag that left the window. When the drop landed on an
+/// Explorer folder or the Desktop, `destination` names that folder and the
+/// UI downloads into it with the regular transfer engine (progress, resume,
+/// verification). Otherwise the shell received virtual files directly.
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalDragResult {
+    pub dropped: bool,
+    pub destination: Option<String>,
+}
+
 #[tauri::command]
 pub async fn start_external_drag(
     app: AppHandle,
@@ -300,9 +311,9 @@ pub async fn start_external_drag(
     id: String,
     paths: Vec<String>,
     roots: Option<Vec<DragRootHint>>,
-) -> Result<bool> {
+) -> Result<ExternalDragResult> {
     if paths.is_empty() {
-        return Ok(false);
+        return Ok(ExternalDragResult::default());
     }
     let ctx = context(&state, &id)?;
     let root_entries = build_root_entries(paths, roots.as_deref())?;
@@ -314,7 +325,7 @@ pub async fn start_external_drag(
     #[cfg(not(windows))]
     {
         let _ = (app, root_entries, ctx);
-        Ok(false)
+        Ok(ExternalDragResult::default())
     }
 }
 
@@ -323,8 +334,8 @@ mod win_drag {
     use super::*;
     use windows::Win32::Foundation::{
         DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DV_E_FORMATETC, E_ABORT, E_FAIL, E_INVALIDARG,
-        E_NOTIMPL, E_POINTER, HGLOBAL, POINTL, SIZE, STG_E_ACCESSDENIED, STG_E_INVALIDFUNCTION,
-        S_FALSE, S_OK,
+        E_NOTIMPL, E_POINTER, HGLOBAL, HWND, POINT, POINTL, SIZE, STG_E_ACCESSDENIED,
+        STG_E_INVALIDFUNCTION, S_FALSE, S_OK,
     };
     use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
     use windows::Win32::System::Com::{
@@ -354,7 +365,10 @@ mod win_drag {
         SHDoDragDrop, CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, CFSTR_TARGETCLSID, FD_ATTRIBUTES,
         FD_FILESIZE, FD_PROGRESSUI, FILEDESCRIPTORW,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetClassNameW, GetCursorPos, GetSystemMetrics, GetWindowThreadProcessId,
+        IsChild, WindowFromPoint, GA_PARENT, GA_ROOT, SM_SWAPBUTTON,
+    };
     use windows_core::{implement, Interface, Ref, BOOL, HRESULT};
 
     const STREAM_BUFFER_THRESHOLD: u64 = 2 * 1024 * 1024;
@@ -662,9 +676,162 @@ mod win_drag {
         }
     }
 
+    enum DropTarget {
+        /// A file-system folder in Explorer or on the Desktop.
+        Folder(PathBuf),
+        /// Released over ShellDock itself.
+        Own,
+        /// Another application, a virtual folder or an unmappable item.
+        Unknown,
+    }
+
+    fn class_name(hwnd: HWND) -> String {
+        let mut buffer = [0u16; 128];
+        let len = unsafe { GetClassNameW(hwnd, &mut buffer) };
+        String::from_utf16_lossy(&buffer[..len.max(0) as usize])
+    }
+
+    fn inside_class(mut hwnd: HWND, wanted: &str) -> bool {
+        for _ in 0..32 {
+            if hwnd.is_invalid() {
+                return false;
+            }
+            if class_name(hwnd) == wanted {
+                return true;
+            }
+            hwnd = unsafe { GetAncestor(hwnd, GA_PARENT) };
+        }
+        false
+    }
+
+    fn desktop_folder() -> Option<PathBuf> {
+        use windows::Win32::System::Com::CoTaskMemFree;
+        use windows::Win32::UI::Shell::{FOLDERID_Desktop, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+        let raw = unsafe { SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None) }.ok()?;
+        let path = unsafe { raw.to_string() }.ok();
+        unsafe { CoTaskMemFree(Some(raw.0 as *const _)) };
+        path.map(PathBuf::from)
+    }
+
+    /// Finds the folder shown by the Explorer window (or Windows 11 tab) that
+    /// contains `hwnd`.
+    fn explorer_folder(hwnd: HWND) -> Option<PathBuf> {
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoTaskMemFree, IServiceProvider, CLSCTX_ALL,
+        };
+        use windows::Win32::System::Variant::VARIANT;
+        use windows::Win32::UI::Shell::{
+            IFolderView, IShellBrowser, IShellItem, IShellWindows, SID_STopLevelBrowser,
+            ShellWindows, SIGDN_FILESYSPATH,
+        };
+        let windows: IShellWindows =
+            unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) }.ok()?;
+        let count = unsafe { windows.Count() }.ok()?;
+        for index in 0..count {
+            let Ok(dispatch) = (unsafe { windows.Item(&VARIANT::from(index)) }) else {
+                continue;
+            };
+            let Ok(provider) = dispatch.cast::<IServiceProvider>() else {
+                continue;
+            };
+            let Ok(browser) =
+                (unsafe { provider.QueryService::<IShellBrowser>(&SID_STopLevelBrowser) })
+            else {
+                continue;
+            };
+            let Ok(browser_window) = (unsafe { browser.GetWindow() }) else {
+                continue;
+            };
+            if browser_window != hwnd && !unsafe { IsChild(browser_window, hwnd) }.as_bool() {
+                continue;
+            }
+            let view = unsafe { browser.QueryActiveShellView() }.ok()?;
+            let folder_view: IFolderView = view.cast().ok()?;
+            let folder: IShellItem = unsafe { folder_view.GetFolder() }.ok()?;
+            let raw = unsafe { folder.GetDisplayName(SIGDN_FILESYSPATH) }.ok()?;
+            let path = unsafe { raw.to_string() }.ok();
+            unsafe { CoTaskMemFree(Some(raw.0 as *const _)) };
+            return path.map(PathBuf::from).filter(|p| p.is_dir());
+        }
+        None
+    }
+
+    /// Name of the list item (file or folder icon) under the cursor, if any.
+    fn item_under_cursor(point: POINT) -> Option<String> {
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+        use windows::Win32::UI::Accessibility::{
+            CUIAutomation, IUIAutomation, UIA_ListItemControlTypeId,
+        };
+        let automation: IUIAutomation =
+            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
+        let walker = unsafe { automation.ControlViewWalker() }.ok()?;
+        let mut element = unsafe { automation.ElementFromPoint(point) }.ok()?;
+        for _ in 0..4 {
+            if unsafe { element.CurrentControlType() }.ok()? == UIA_ListItemControlTypeId {
+                let name = unsafe { element.CurrentName() }.ok()?.to_string();
+                return (!name.is_empty()).then_some(name);
+            }
+            element = unsafe { walker.GetParentElement(&element) }.ok()?;
+        }
+        None
+    }
+
+    fn resolve_drop_target(point: POINT) -> DropTarget {
+        let hwnd = unsafe { WindowFromPoint(point) };
+        if hwnd.is_invalid() {
+            return DropTarget::Unknown;
+        }
+        let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(root, Some(&mut pid)) };
+        if pid == std::process::id() {
+            return DropTarget::Own;
+        }
+        // Only the file list area maps to a folder; the navigation pane,
+        // address bar and other apps keep the regular shell drop.
+        if !inside_class(hwnd, "SHELLDLL_DefView") {
+            return DropTarget::Unknown;
+        }
+        let base = match class_name(root).as_str() {
+            "Progman" | "WorkerW" => desktop_folder(),
+            "CabinetWClass" | "ExploreWClass" => explorer_folder(hwnd),
+            _ => None,
+        };
+        let Some(base) = base else {
+            return DropTarget::Unknown;
+        };
+        let Some(name) = item_under_cursor(point) else {
+            return DropTarget::Folder(base);
+        };
+        let candidate = base.join(&name);
+        if candidate.is_dir() {
+            return DropTarget::Folder(candidate);
+        }
+        // Dropping onto a file means "into its folder". Explorer may hide
+        // extensions, so also match the stem.
+        let is_file = candidate.is_file()
+            || fs::read_dir(&base)
+                .map(|entries| {
+                    entries.flatten().any(|entry| {
+                        entry.path().is_file()
+                            && entry.path().file_stem().and_then(|s| s.to_str())
+                                == Some(name.as_str())
+                    })
+                })
+                .unwrap_or(false);
+        if is_file {
+            DropTarget::Folder(base)
+        } else {
+            // A display name that is not a real child (Recycle Bin, a
+            // localized special folder, ...): let Explorer handle the drop.
+            DropTarget::Unknown
+        }
+    }
+
     #[implement(IDropSource)]
     struct RemoteDropSource {
         drop_signaled: Arc<AtomicBool>,
+        resolved: Arc<Mutex<Option<PathBuf>>>,
     }
 
     impl IDropSource_Impl for RemoteDropSource_Impl {
@@ -685,8 +852,21 @@ mod win_drag {
             };
             let physical_down = unsafe { (GetAsyncKeyState(primary_vk) as u16 & 0x8000) != 0 };
             if (grfkeystate.0 & MK_LBUTTON.0) == 0 && !physical_down {
-                self.drop_signaled.store(true, Ordering::SeqCst);
-                return DRAGDROP_S_DROP;
+                let mut point = POINT::default();
+                let _ = unsafe { GetCursorPos(&mut point) };
+                return match resolve_drop_target(point) {
+                    // ShellDock downloads into the folder itself so the user
+                    // sees real progress and gets resume/verification.
+                    DropTarget::Folder(path) => {
+                        *self.resolved.lock().unwrap() = Some(path);
+                        DRAGDROP_S_CANCEL
+                    }
+                    DropTarget::Own => DRAGDROP_S_CANCEL,
+                    DropTarget::Unknown => {
+                        self.drop_signaled.store(true, Ordering::SeqCst);
+                        DRAGDROP_S_DROP
+                    }
+                };
             }
             S_OK
         }
@@ -729,12 +909,7 @@ mod win_drag {
             if let Some(pooled) = self.sftp_pool.lock().unwrap().pop() {
                 return Ok(pooled);
             }
-            let session = authenticate(&self.ctx)?;
-            let sftp = session.sftp().map_err(err)?;
-            Ok(PooledSftp {
-                sftp,
-                _session: session,
-            })
+            PooledSftp::connect(&self.ctx)
         }
 
         fn checkin_sftp(&self, pooled: PooledSftp) {
@@ -980,23 +1155,13 @@ mod win_drag {
                         let pooled = if let Some(p) = pool.lock().unwrap().pop() {
                             p
                         } else {
-                            let session = authenticate(&ctx)?;
-                            let sftp = session.sftp().map_err(err)?;
-                            PooledSftp {
-                                sftp,
-                                _session: session,
-                            }
+                            PooledSftp::connect(&ctx)?
                         };
                         let mut remote = match pooled.sftp.open(Path::new(&remote_path)) {
                             Ok(f) => f,
                             Err(_) => {
                                 // Reconnect once if pooled connection became stale.
-                                let session = authenticate(&ctx)?;
-                                let sftp = session.sftp().map_err(err)?;
-                                let fresh = PooledSftp {
-                                    sftp,
-                                    _session: session,
-                                };
+                                let fresh = PooledSftp::connect(&ctx)?;
                                 let mut f =
                                     fresh.sftp.open(Path::new(&remote_path)).map_err(err)?;
                                 let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
@@ -1366,7 +1531,7 @@ mod win_drag {
         app: AppHandle,
         root_entries: Vec<DragEntry>,
         ctx: Arc<Context>,
-    ) -> Result<bool> {
+    ) -> Result<ExternalDragResult> {
         let error_app = app.clone();
         let error_sent = Arc::new(AtomicBool::new(false));
         let error_reporter: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |msg: &str| {
@@ -1379,6 +1544,8 @@ mod win_drag {
         let raw_stream = handle.raw_stream;
         let drop_signaled = handle.drop_signaled;
 
+        let resolved = Arc::new(Mutex::new(None::<PathBuf>));
+        let resolved_for_source = resolved.clone();
         let (tx, rx) = mpsc::sync_channel(1);
         let dispatch = app.run_on_main_thread(move || {
             let outcome = (|| -> Result<bool> {
@@ -1390,7 +1557,11 @@ mod win_drag {
                 let _ole = OleGuard;
                 let data_obj =
                     unsafe { unmarshal_data_object(raw_stream, "COM drag unmarshaling failed") }?;
-                let drop_src: IDropSource = RemoteDropSource { drop_signaled }.into();
+                let drop_src: IDropSource = RemoteDropSource {
+                    drop_signaled,
+                    resolved: resolved_for_source,
+                }
+                .into();
                 unsafe {
                     let _ = ReleaseCapture();
                 }
@@ -1406,7 +1577,16 @@ mod win_drag {
             unsafe { release_marshal_stream(raw_stream) };
             return Err(err(e));
         }
-        rx.recv().map_err(err)?
+        let dropped = rx.recv().map_err(err)??;
+        let destination = resolved
+            .lock()
+            .unwrap()
+            .take()
+            .map(|p| p.to_string_lossy().into_owned());
+        Ok(ExternalDragResult {
+            dropped: dropped || destination.is_some(),
+            destination,
+        })
     }
 
     #[cfg(test)]

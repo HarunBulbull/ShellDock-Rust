@@ -17,6 +17,10 @@ import {
 import "@xterm/xterm/css/xterm.css";
 import type { Connection, TerminalEvent } from "./types";
 import { errorText } from "./types";
+import { connectOptions, getSettings } from "./settings";
+
+export type ShellState =
+  "connecting" | "connected" | "reconnecting" | "disconnected" | "failed";
 
 interface Props {
   connection: Connection;
@@ -26,7 +30,17 @@ interface Props {
   initialSecret?: string;
   onCredentialSaved?: (id: string, saved: boolean) => void;
   onSession: (id: string | null) => void;
+  onState?: (state: ShellState) => void;
 }
+
+/** Backoff for automatic reconnects (seconds). ~5 minutes in total. */
+const RECONNECT_DELAYS = [1, 2, 4, 8, 15, 30, 30, 60, 60, 60];
+
+/** Failures that retrying cannot fix without the user. */
+const needsUser = (message: string) =>
+  message.startsWith("Authentication failed") ||
+  message.startsWith("Host key") ||
+  message.startsWith("Review and trust");
 
 export default function TerminalPane({
   connection,
@@ -36,10 +50,10 @@ export default function TerminalPane({
   initialSecret = "",
   onCredentialSaved,
   onSession,
+  onState,
 }: Props) {
   const container = useRef<HTMLDivElement>(null),
     term = useRef<Terminal | null>(null),
-    session = useRef<string | null>(null),
     search = useRef<SearchAddon | null>(null),
     fit = useRef<FitAddon | null>(null);
   const [status, setStatus] = useState("Disconnected"),
@@ -53,22 +67,50 @@ export default function TerminalPane({
     [fontSize, setFontSize] = useState(
       () => Number(localStorage.getItem("terminal.fontSize")) || 14,
     ),
-    [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+    [menu, setMenu] = useState<{ x: number; y: number } | null>(null),
+    [retry, setRetry] = useState<{
+      attempt: number;
+      at: number;
+    } | null>(null),
+    [now, setNow] = useState(Date.now());
   const [challenge, setChallenge] = useState<{
       fingerprint: string;
       previous: string | null;
     } | null>(null),
     [failure, setFailure] = useState("");
-  const alive = useRef(true),
+  /** Workspace id in Rust. It survives shell drops so SFTP and transfers keep
+   *  running; only an explicit disconnect or closing the tab releases it. */
+  const session = useRef<string | null>(null),
+    shellUp = useRef(false),
+    alive = useRef(true),
     callback = useRef(onSession),
+    stateCallback = useRef(onState),
     credCallback = useRef(onCredentialSaved),
     generation = useRef(0),
     attemptedAuto = useRef(false),
     manualStop = useRef(false),
-    secretRef = useRef(secret);
+    secretRef = useRef(secret),
+    rememberRef = useRef(remember),
+    historyRef = useRef(hasHistory),
+    retryTimer = useRef<number | null>(null),
+    retryAttempt = useRef(0),
+    startRef = useRef<
+      (
+        trusted?: boolean,
+        secretOverride?: string,
+        auto?: boolean,
+      ) => Promise<void>
+    >(async () => {});
   callback.current = onSession;
+  stateCallback.current = onState;
   credCallback.current = onCredentialSaved;
   secretRef.current = secret;
+  rememberRef.current = remember;
+  historyRef.current = hasHistory;
+
+  function report(state: ShellState) {
+    stateCallback.current?.(state);
+  }
 
   function updateFontSize(next: number) {
     const clamped = Math.max(10, Math.min(24, next));
@@ -95,6 +137,55 @@ export default function TerminalPane({
       })
       .catch(() => {});
   }
+
+  function clearRetry() {
+    if (retryTimer.current !== null) window.clearTimeout(retryTimer.current);
+    retryTimer.current = null;
+    setRetry(null);
+  }
+
+  /** Schedules automatic reconnect attempt `attempt` (1-based). */
+  function scheduleReconnect(attempt: number, reason: string) {
+    clearRetry();
+    if (attempt > RECONNECT_DELAYS.length) {
+      retryAttempt.current = 0;
+      setStatus("Connection lost");
+      setFailure(
+        `Automatic reconnect stopped after ${RECONNECT_DELAYS.length} attempts. ${reason}`,
+      );
+      report("failed");
+      return;
+    }
+    retryAttempt.current = attempt;
+    const delay = RECONNECT_DELAYS[attempt - 1] * 1000;
+    setRetry({ attempt, at: Date.now() + delay });
+    setStatus("Reconnecting");
+    report("reconnecting");
+    retryTimer.current = window.setTimeout(() => {
+      retryTimer.current = null;
+      setRetry(null);
+      void startRef.current(false, undefined, true);
+    }, delay);
+  }
+
+  function reconnectNow() {
+    if (retryTimer.current === null) return;
+    clearRetry();
+    void startRef.current(false, undefined, true);
+  }
+
+  useEffect(() => {
+    if (!retry) return;
+    const tick = window.setInterval(() => setNow(Date.now()), 500);
+    return () => window.clearInterval(tick);
+  }, [retry]);
+
+  // Coming back online (Wi-Fi reconnect, resume from sleep) retries at once.
+  useEffect(() => {
+    const online = () => reconnectNow();
+    window.addEventListener("online", online);
+    return () => window.removeEventListener("online", online);
+  }, []);
 
   useEffect(() => {
     alive.current = true;
@@ -123,14 +214,14 @@ export default function TerminalPane({
       fit.current = fitAddon;
       search.current = searchAddon;
       const data = terminal.onData((value) => {
-        if (session.current)
+        if (session.current && shellUp.current)
           void invoke("terminal_write", {
             id: session.current,
             data: value,
-          }).catch((e) => setFailure(errorText(e)));
+          }).catch(() => {});
       });
       const resize = terminal.onResize(({ cols, rows }) => {
-        if (session.current)
+        if (session.current && shellUp.current)
           void invoke("terminal_resize", {
             id: session.current,
             cols,
@@ -199,9 +290,11 @@ export default function TerminalPane({
       alive.current = false;
       generation.current++;
       cancelAnimationFrame(frame);
+      if (retryTimer.current !== null) window.clearTimeout(retryTimer.current);
       dispose();
       if (session.current) void invoke("disconnect", { id: session.current });
       session.current = null;
+      shellUp.current = false;
       callback.current(null);
     };
   }, []);
@@ -230,88 +323,134 @@ export default function TerminalPane({
       if (e.key === "Escape") {
         setChallenge(null);
         setStatus("Disconnected");
+        report("disconnected");
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [challenge]);
 
-  async function start(trusted = false, secretOverride?: string) {
+  async function start(trusted = false, secretOverride?: string, auto = false) {
     const attempt = ++generation.current;
     manualStop.current = false;
+    if (!auto) {
+      clearRetry();
+      retryAttempt.current = 0;
+    }
     setBusy(true);
     setFailure("");
-    setStatus("Checking host key…");
+    setStatus(auto ? "Reconnecting" : "Checking host key…");
+    report(auto || historyRef.current ? "reconnecting" : "connecting");
+    const current = () => alive.current && attempt === generation.current;
     try {
-      if (session.current) {
-        await invoke("disconnect", { id: session.current });
-        session.current = null;
-        callback.current(null);
-      }
       if (!trusted) {
         const probe = await invoke<{
           fingerprint: string;
           previous: string | null;
-        }>("probe_host", { connection });
-        if (!alive.current || attempt !== generation.current) return;
+        }>("probe_host", { connection, options: connectOptions() });
+        if (!current()) return;
         if (probe.fingerprint !== probe.previous) {
-          if (alive.current) setChallenge(probe);
+          // Never reconnect silently to a server whose identity changed.
+          clearRetry();
+          retryAttempt.current = 0;
+          setChallenge(probe);
           setStatus("Host verification required");
+          report("disconnected");
           return;
         }
       }
-      setStatus("Connecting…");
+      setStatus(auto ? "Reconnecting" : "Connecting…");
       const output = new Channel<TerminalEvent>();
-      let ended = false;
       output.onmessage = (event) => {
-        if (!alive.current || attempt !== generation.current) return;
+        if (!current()) return;
         if (event.kind === "output") {
-          setHasHistory(true);
+          if (!historyRef.current) setHasHistory(true);
           term.current?.write(new Uint8Array(event.data));
+          return;
         }
-        if (event.kind === "error") setFailure(event.data);
-        if (event.kind === "closed") {
-          ended = true;
-          session.current = null;
-          setStatus("Disconnected");
-          callback.current(null);
-          term.current?.writeln("\r\n\x1b[90m[Session closed]\x1b[0m");
+        if (event.kind === "error") {
+          setFailure(event.data);
+          return;
+        }
+        // closed
+        shellUp.current = false;
+        const info = event.data;
+        if (info.reason === "requested") return;
+        if (info.reason === "exit") {
+          setStatus("Session ended");
+          report("disconnected");
+          term.current?.writeln(
+            `\r\n\x1b[90m[Remote session ended${
+              info.exitStatus ? ` · exit status ${info.exitStatus}` : ""
+            }]\x1b[0m`,
+          );
+          return;
+        }
+        const reason =
+          info.reason === "signal"
+            ? `The remote shell was terminated (${info.signal}).`
+            : "The connection to the server was lost.";
+        term.current?.writeln(`\r\n\x1b[33m[${reason}]\x1b[0m`);
+        if (getSettings().autoReconnect && !manualStop.current) {
+          scheduleReconnect(1, reason);
+        } else {
+          setStatus("Connection lost");
+          report("failed");
         }
       };
-      if (hasHistory) {
+      if (historyRef.current) {
         term.current?.writeln("\r\n\x1b[90m─── Reconnecting ───\x1b[0m");
       }
       const usedSecret = secretOverride ?? secretRef.current;
       const id = await invoke<string>("connect", {
         connection,
         secret: usedSecret,
-        remember,
+        remember: rememberRef.current,
         output,
         cols: term.current?.cols ?? 100,
         rows: term.current?.rows ?? 30,
+        sessionId: session.current,
+        options: connectOptions(),
       });
-      if (!alive.current || ended || attempt !== generation.current) {
-        await invoke("disconnect", { id });
+      if (!current()) {
+        // Superseded (tab closed or a newer attempt): release only a session
+        // that this attempt created.
+        if (id !== session.current) await invoke("disconnect", { id });
         return;
       }
-      if (remember && usedSecret) {
+      if (rememberRef.current && usedSecret) {
         credCallback.current?.(connection.id, true);
       }
-      session.current = id;
-      callback.current(id);
+      shellUp.current = true;
+      retryAttempt.current = 0;
+      clearRetry();
+      if (session.current !== id) {
+        session.current = id;
+        callback.current(id);
+      }
       setSecret("");
       setShowPromptCard(false);
       setStatus("Connected");
+      report("connected");
       term.current?.focus();
     } catch (e) {
-      if (alive.current && attempt === generation.current) {
-        setFailure(errorText(e));
-        setStatus("Connection failed");
+      if (!current()) return;
+      const message = errorText(e);
+      if (auto && !needsUser(message) && getSettings().autoReconnect) {
+        scheduleReconnect(retryAttempt.current + 1, message);
+        return;
       }
+      clearRetry();
+      retryAttempt.current = 0;
+      setFailure(message);
+      setStatus("Connection failed");
+      report("failed");
+      if (needsUser(message) && historyRef.current) setShowPromptCard(true);
     } finally {
       if (alive.current && attempt === generation.current) setBusy(false);
     }
   }
+  startRef.current = start;
 
   async function accept() {
     try {
@@ -329,23 +468,29 @@ export default function TerminalPane({
   async function stop() {
     manualStop.current = true;
     generation.current++;
-    if (session.current) await invoke("disconnect", { id: session.current });
+    clearRetry();
+    retryAttempt.current = 0;
+    shellUp.current = false;
+    const id = session.current;
     session.current = null;
     callback.current(null);
+    if (id) await invoke("disconnect", { id }).catch(() => {});
     setStatus("Disconnected");
+    report("disconnected");
     setBusy(false);
   }
 
-  const showFullCard =
-    status !== "Connected" && (!hasHistory || showPromptCard);
+  const connected = status === "Connected";
+  const showFullCard = !connected && !retry && (!hasHistory || showPromptCard);
   const showReconnectBanner =
-    status !== "Connected" && hasHistory && !showPromptCard;
+    !connected && (hasHistory || Boolean(retry)) && !showPromptCard;
+  const seconds = retry ? Math.max(0, Math.ceil((retry.at - now) / 1000)) : 0;
 
   return (
     <section className="terminal-pane">
       <div className="pane-toolbar">
         <span
-          className={`status-dot ${status === "Connected" ? "online" : ""}`}
+          className={`status-dot ${connected ? "online" : retry || busy ? "pending" : ""}`}
         />
         <span>{status}</span>
         {hasSavedCredential && connection.auth !== "agent" && (
@@ -374,7 +519,6 @@ export default function TerminalPane({
           title="Clear terminal buffer"
           onClick={() => {
             term.current?.clear();
-            setHasHistory(false);
           }}
         >
           <Eraser size={14} />
@@ -385,12 +529,16 @@ export default function TerminalPane({
         >
           <Search size={15} />
         </button>
-        <button title="Reconnect" disabled={busy} onClick={() => void start()}>
+        <button
+          title="Reconnect (opens a new shell; file transfers keep running)"
+          disabled={busy && !retry}
+          onClick={() => void start()}
+        >
           <RotateCw size={15} />
         </button>
         <button
           title="Disconnect"
-          disabled={status === "Disconnected" && !busy}
+          disabled={status === "Disconnected" && !busy && !retry}
           onClick={() => void stop()}
         >
           <Unplug size={15} />
@@ -420,20 +568,58 @@ export default function TerminalPane({
         </div>
       )}
       {showReconnectBanner && (
-        <div className="reconnect-banner" role="region" aria-label="Reconnect">
+        <div
+          className={`reconnect-banner ${retry ? "pending" : ""}`}
+          role="region"
+          aria-label="Reconnect"
+        >
           <span>
-            <strong>{status}</strong>
-            {failure ? ` · ${failure}` : " · Terminal history preserved below"}
+            {retry ? (
+              <>
+                <strong>Connection lost</strong> · Reconnecting in {seconds}s
+                (attempt {retry.attempt} of {RECONNECT_DELAYS.length})
+                {failure ? ` · ${failure}` : ""}
+              </>
+            ) : (
+              <>
+                <strong>{status}</strong>
+                {failure
+                  ? ` · ${failure}`
+                  : " · Terminal history preserved below"}
+              </>
+            )}
           </span>
           <span className="spacer" />
-          <button onClick={() => setShowPromptCard(true)}>Credentials…</button>
-          <button
-            className="primary"
-            disabled={busy}
-            onClick={() => void start()}
-          >
-            {busy ? status : "Reconnect"}
-          </button>
+          {retry ? (
+            <>
+              <button
+                onClick={() => {
+                  clearRetry();
+                  retryAttempt.current = 0;
+                  setStatus("Disconnected");
+                  report("disconnected");
+                }}
+              >
+                Stop retrying
+              </button>
+              <button className="primary" onClick={reconnectNow}>
+                Reconnect now
+              </button>
+            </>
+          ) : (
+            <>
+              <button onClick={() => setShowPromptCard(true)}>
+                Credentials…
+              </button>
+              <button
+                className="primary"
+                disabled={busy}
+                onClick={() => void start()}
+              >
+                {busy ? status : "Reconnect"}
+              </button>
+            </>
+          )}
         </div>
       )}
       <div
@@ -514,7 +700,7 @@ export default function TerminalPane({
           </form>
         </div>
       )}
-      {status === "Connected" && failure && (
+      {connected && failure && (
         <div className="error terminal-error" role="alert">
           <span>{failure}</span>
           <button title="Dismiss error" onClick={() => setFailure("")}>
@@ -571,7 +757,6 @@ export default function TerminalPane({
             role="menuitem"
             onClick={() => {
               term.current?.clear();
-              setHasHistory(false);
               setMenu(null);
             }}
           >
@@ -641,6 +826,7 @@ export default function TerminalPane({
                 onClick={() => {
                   setChallenge(null);
                   setStatus("Disconnected");
+                  report("disconnected");
                 }}
               >
                 Cancel

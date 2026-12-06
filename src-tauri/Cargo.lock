@@ -3256,13 +3256,14 @@ dependencies = [
 
 [[package]]
 name = "shelldock"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "keyring",
  "serde",
  "serde_json",
  "sha2",
+ "socket2",
  "ssh2",
  "tauri",
  "tauri-build",

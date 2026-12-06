@@ -173,7 +173,7 @@ async function main() {
       page.getByRole("heading", { name: "Upload 2 items" }),
     ).toBeVisible();
     await page.getByRole("button", { name: "Start upload" }).click();
-    await expect(page.getByText("Transfer complete")).toBeVisible();
+    await expect(page.getByText(/^Completed ·/)).toHaveCount(1);
     await expect(
       remote.getByRole("option", { name: /first.txt/ }),
     ).toBeVisible();
@@ -189,7 +189,9 @@ async function main() {
       page.getByRole("combobox", { name: "Conflict policy" }),
     ).toHaveValue("replace");
     await page.getByRole("button", { name: "Start upload" }).click();
-    await expect(page.getByText("Transfer complete — verified")).toBeVisible();
+    await expect(
+      page.getByText("Completed · every byte verified on the server"),
+    ).toHaveCount(2);
     await local
       .getByRole("option", { name: /second.txt/ })
       .dragTo(remote.getByRole("option", { name: /project/ }));
@@ -197,7 +199,7 @@ async function main() {
       page.getByRole("heading", { name: "Upload 1 item", exact: true }),
     ).toBeVisible();
     await page.getByRole("button", { name: "Start upload" }).click();
-    await expect(page.getByText("Transfer complete")).toBeVisible();
+    await expect(page.getByText(/^Completed ·/)).toHaveCount(3);
     await page.getByLabel("Local path", { exact: true }).fill(destination);
     await page.getByLabel("Local path", { exact: true }).press("Enter");
     await expect(local.getByRole("option")).toHaveCount(0);
@@ -233,7 +235,10 @@ async function main() {
       ),
       "nested upload/download",
     );
-    await expect(page.getByText("Transfer complete")).toBeVisible();
+    await expect(page.getByText(/^Completed ·/)).toHaveCount(4);
+    await expect(page.getByText("Completed · file sizes verified")).toHaveCount(
+      1,
+    );
     await page.getByRole("button", { name: "Show all transfers" }).click();
     await expect(page.getByRole("dialog", { name: "Transfers" })).toContainText(
       "completed",
@@ -273,7 +278,9 @@ async function main() {
     await expect(local.getByRole("option")).toHaveCount(0);
     await assert.rejects(access(join(destination, "renamed.txt")));
     await assert.rejects(access(join(destination, "project")));
-    // Verify real WebView2 Remote -> Local pointer drag-and-drop.
+    // Verify real WebView2 Remote -> Local pointer drag-and-drop. Selection is
+    // kept after downloads, so select only the dragged file first.
+    await remote.getByRole("option", { name: /first.txt/ }).click();
     await remote.getByRole("option", { name: /first.txt/ }).dragTo(local);
     await expect(
       page.getByRole("heading", { name: "Download 1 item", exact: true }),
