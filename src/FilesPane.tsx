@@ -53,6 +53,7 @@ import type {
 } from "./types";
 import { desktop, errorText, formatOctalPermissions } from "./types";
 import { getSettings } from "./settings";
+import { clampMenu } from "./menu";
 
 type Progress = BatchProgress;
 type Policy = "skip" | "replace" | "different";
@@ -2414,6 +2415,7 @@ export default function FilesPane({
       {contextMenu && (
         <div
           className="context-menu"
+          ref={(el) => clampMenu(el)}
           style={{ left: contextMenu.x, top: contextMenu.y }}
           role="menu"
           onPointerDown={(e) => e.stopPropagation()}

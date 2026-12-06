@@ -24,6 +24,7 @@ import {
   Columns2,
 } from "lucide-react";
 import TerminalPane, { type ShellState } from "./TerminalPane";
+import { clampMenu } from "./menu";
 import FilesPane, { type TransferStatus } from "./FilesPane";
 import {
   connectOptions,
@@ -1351,6 +1352,7 @@ export default function App() {
       {sidebarMenu && (
         <div
           className="context-menu"
+          ref={(el) => clampMenu(el)}
           style={{ left: sidebarMenu.x, top: sidebarMenu.y }}
           role="menu"
           onPointerDown={(e) => e.stopPropagation()}
@@ -1420,6 +1422,7 @@ export default function App() {
       {tabMenu && (
         <div
           className="context-menu"
+          ref={(el) => clampMenu(el)}
           style={{ left: tabMenu.x, top: tabMenu.y }}
           role="menu"
           onPointerDown={(e) => e.stopPropagation()}

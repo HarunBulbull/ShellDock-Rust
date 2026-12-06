@@ -929,3 +929,78 @@ test("narrow windows keep editor and terminal controls clickable beside the file
     .first()
     .click({ trial: true, timeout: 5000 });
 });
+
+test("context menus stay on screen and paste keeps the terminal focused", async ({
+  page,
+  context,
+}) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await mockDesktop(page);
+  await page.goto("/");
+  await connect(page);
+  const host = page.locator(".terminal-host");
+  const box = (await host.boundingBox())!;
+  // Right-click near the bottom-right corner of the terminal (clear of the
+  // scrollbar, which has no context menu).
+  await page.mouse.click(box.x + box.width - 30, box.y + box.height - 12, {
+    button: "right",
+  });
+  const menu = page.getByRole("menu");
+  await expect(menu).toBeVisible();
+  const viewport = page.viewportSize()!;
+  const menuBox = (await menu.boundingBox())!;
+  expect(menuBox.y + menuBox.height).toBeLessThanOrEqual(viewport.height);
+  expect(menuBox.x + menuBox.width).toBeLessThanOrEqual(viewport.width);
+
+  await page.evaluate(() => navigator.clipboard.writeText("echo pasted"));
+  await menu.getByRole("menuitem", { name: "Paste" }).click();
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        (window as any).__commands
+          .filter((c: any) => c.cmd === "terminal_write")
+          .map((c: any) => c.args.data)
+          .join(""),
+      ),
+    )
+    .toContain("echo pasted");
+  // Typing continues without clicking the terminal again.
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        Boolean(document.activeElement?.closest(".terminal-host")),
+      ),
+    )
+    .toBe(true);
+  await page.keyboard.type("x");
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        (window as any).__commands
+          .filter((c: any) => c.cmd === "terminal_write")
+          .map((c: any) => c.args.data),
+      ),
+    )
+    .toContain("x");
+
+  // Ctrl+V pastes text instead of sending ^V to the shell.
+  await page.evaluate(() => navigator.clipboard.writeText("ls -la"));
+  await page.keyboard.press("Control+v");
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        (window as any).__commands
+          .filter((c: any) => c.cmd === "terminal_write")
+          .map((c: any) => c.args.data)
+          .join(""),
+      ),
+    )
+    .toContain("ls -la");
+  const sent = await page.evaluate(() =>
+    (window as any).__commands
+      .filter((c: any) => c.cmd === "terminal_write")
+      .map((c: any) => c.args.data)
+      .join(""),
+  );
+  expect(sent).not.toContain("\u0016");
+});

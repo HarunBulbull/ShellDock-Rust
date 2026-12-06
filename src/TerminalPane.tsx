@@ -18,6 +18,7 @@ import "@xterm/xterm/css/xterm.css";
 import type { Connection, TerminalEvent } from "./types";
 import { errorText } from "./types";
 import { connectOptions, getSettings } from "./settings";
+import { clampMenu } from "./menu";
 
 export type ShellState =
   "connecting" | "connected" | "reconnecting" | "disconnected" | "failed";
@@ -130,12 +131,38 @@ export default function TerminalPane({
   }
 
   function pasteFromClipboard() {
+    // Paste from the menu would otherwise leave focus on the closed menu,
+    // forcing an extra click before typing continues.
+    term.current?.focus();
     void navigator.clipboard
       ?.readText()
       .then((text) => {
         if (text) term.current?.paste(text);
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => term.current?.focus());
+  }
+
+  /** Fits rows/cols to the visible area once per frame and keeps the remote
+   *  PTY in sync, so the prompt never ends up below the visible area. */
+  const fitFrame = useRef<number | null>(null);
+  function scheduleFit() {
+    if (fitFrame.current !== null) return;
+    fitFrame.current = requestAnimationFrame(() => {
+      fitFrame.current = null;
+      if (!container.current?.clientWidth || !container.current.clientHeight)
+        return;
+      fit.current?.fit();
+    });
+  }
+  function syncPtySize() {
+    const terminal = term.current;
+    if (!terminal || !session.current || !shellUp.current) return;
+    void invoke("terminal_resize", {
+      id: session.current,
+      cols: terminal.cols,
+      rows: terminal.rows,
+    }).catch(() => {});
   }
 
   function clearRetry() {
@@ -228,10 +255,20 @@ export default function TerminalPane({
             rows,
           }).catch(() => {});
       });
-      const observer = new ResizeObserver(() => {
-        if (container.current?.clientWidth) fitAddon.fit();
-      });
+      const observer = new ResizeObserver(() => scheduleFit());
       observer.observe(container.current!);
+      // Display scale changes (another monitor, Windows scaling) change the
+      // cell size without resizing the container.
+      let dpiQuery = matchMedia(`(resolution: ${devicePixelRatio}dppx)`);
+      const onDpi = () => {
+        dpiQuery.removeEventListener("change", onDpi);
+        dpiQuery = matchMedia(`(resolution: ${devicePixelRatio}dppx)`);
+        dpiQuery.addEventListener("change", onDpi);
+        scheduleFit();
+      };
+      dpiQuery.addEventListener("change", onDpi);
+      window.addEventListener("resize", scheduleFit);
+      void document.fonts?.ready.then(() => scheduleFit());
       terminal.attachCustomKeyEventHandler((e) => {
         if (e.type !== "keydown") return true;
         if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "f") {
@@ -245,7 +282,10 @@ export default function TerminalPane({
           }
           return true;
         }
-        if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "v") {
+        if (e.ctrlKey && !e.altKey && e.key.toLowerCase() === "v") {
+          // Ctrl+V and Ctrl+Shift+V paste, like Windows Terminal. Without
+          // this, bash receives ^V (quoted-insert) and waits for another key.
+          e.preventDefault();
           pasteFromClipboard();
           return false;
         }
@@ -265,6 +305,9 @@ export default function TerminalPane({
       });
       dispose = () => {
         observer.disconnect();
+        dpiQuery.removeEventListener("change", onDpi);
+        window.removeEventListener("resize", scheduleFit);
+        if (fitFrame.current !== null) cancelAnimationFrame(fitFrame.current);
         data.dispose();
         resize.dispose();
         terminal.dispose();
@@ -301,7 +344,7 @@ export default function TerminalPane({
 
   useEffect(() => {
     if (active) {
-      fit.current?.fit();
+      scheduleFit();
       term.current?.focus();
     }
   }, [active]);
@@ -424,6 +467,10 @@ export default function TerminalPane({
       shellUp.current = true;
       retryAttempt.current = 0;
       clearRetry();
+      // The layout may have changed while connecting (banners, overlays);
+      // make the server's PTY match what is actually visible.
+      scheduleFit();
+      requestAnimationFrame(() => requestAnimationFrame(syncPtySize));
       if (session.current !== id) {
         session.current = id;
         callback.current(id);
@@ -711,6 +758,7 @@ export default function TerminalPane({
       {menu && (
         <div
           className="context-menu"
+          ref={(el) => clampMenu(el)}
           style={{ left: menu.x, top: menu.y }}
           role="menu"
           onPointerDown={(e) => e.stopPropagation()}
@@ -721,6 +769,7 @@ export default function TerminalPane({
             onClick={() => {
               copySelection();
               setMenu(null);
+              term.current?.focus();
             }}
           >
             Copy
@@ -739,6 +788,7 @@ export default function TerminalPane({
             onClick={() => {
               term.current?.selectAll();
               setMenu(null);
+              term.current?.focus();
             }}
           >
             Select All
