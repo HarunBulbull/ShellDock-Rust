@@ -7,18 +7,18 @@
 
 Sunucularınızı, SSH oturumlarınızı ve yerel/uzak dosyalarınızı tek çalışma alanında yönetin. Orijinal ShellDock düzenindeki sunucu listesi, terminal ve Remote / Local / Both dosya panelleri Windows için uyarlandı.
 
-**v0.3.0 bir geliştirme önizlemesidir.** Kopan bağlantılarda otomatik yeniden bağlanma, kesintide kaldığı bayttan devam eden paralel transferler, Explorer/Masaüstüne bırakılan klasörler için uygulama içi ilerleme, duraklat/sürdür/yeniden dene, SHA-256 doğrulama, ayarlar ve oturum geri yükleme içerir. Ayrıntılar: [v0.3.0 sürüm notları](docs/RELEASE_NOTES_v0.3.0.md). macOS sürümüyle tam özellik eşitliği henüz sağlanmadı: [eksikler ve yol haritası](docs/PARITY.md).
+**v0.3.1 bir geliştirme önizlemesidir.** Kopan bağlantılarda otomatik yeniden bağlanma, kesintide kaldığı bayttan devam eden paralel transferler, Explorer/Masaüstüne bırakılan klasörler için uygulama içi ilerleme, duraklat/sürdür/yeniden dene, SHA-256 doğrulama, ayarlar ve oturum geri yükleme içerir. Ayrıntılar: [v0.3.1](docs/RELEASE_NOTES_v0.3.1.md) ve [v0.3.0](docs/RELEASE_NOTES_v0.3.0.md) sürüm notları. macOS sürümüyle tam özellik eşitliği henüz sağlanmadı: [eksikler ve yol haritası](docs/PARITY.md).
 
 ## Windows için indir
 
 | Paket                                     | İndirme                                                                                                                                    |
 | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| Windows x64 kurulum dosyası               | [ShellDock_0.3.0_x64-setup.exe](https://github.com/HarunBulbull/ShellDock-Rust/releases/download/v0.3.0/ShellDock_0.3.0_x64-setup.exe)     |
-| Taşınabilir paket — uygulama ve lisanslar | [ShellDock_0.3.0_windows-x64.zip](https://github.com/HarunBulbull/ShellDock-Rust/releases/download/v0.3.0/ShellDock_0.3.0_windows-x64.zip) |
-| Doğrudan çalıştırılabilir uygulama        | [ShellDock_0.3.0_windows-x64.exe](https://github.com/HarunBulbull/ShellDock-Rust/releases/download/v0.3.0/ShellDock_0.3.0_windows-x64.exe) |
-| SHA-256 doğrulama değerleri               | [SHA256SUMS.txt](https://github.com/HarunBulbull/ShellDock-Rust/releases/download/v0.3.0/SHA256SUMS.txt)                                   |
+| Windows x64 kurulum dosyası               | [ShellDock_0.3.1_x64-setup.exe](https://github.com/HarunBulbull/ShellDock-Rust/releases/download/v0.3.1/ShellDock_0.3.1_x64-setup.exe)     |
+| Taşınabilir paket — uygulama ve lisanslar | [ShellDock_0.3.1_windows-x64.zip](https://github.com/HarunBulbull/ShellDock-Rust/releases/download/v0.3.1/ShellDock_0.3.1_windows-x64.zip) |
+| Doğrudan çalıştırılabilir uygulama        | [ShellDock_0.3.1_windows-x64.exe](https://github.com/HarunBulbull/ShellDock-Rust/releases/download/v0.3.1/ShellDock_0.3.1_windows-x64.exe) |
+| SHA-256 doğrulama değerleri               | [SHA256SUMS.txt](https://github.com/HarunBulbull/ShellDock-Rust/releases/download/v0.3.1/SHA256SUMS.txt)                                   |
 
-[Sürüm notları ve tüm dosyalar](https://github.com/HarunBulbull/ShellDock-Rust/releases/tag/v0.3.0)
+[Sürüm notları ve tüm dosyalar](https://github.com/HarunBulbull/ShellDock-Rust/releases/tag/v0.3.1)
 
 Windows 10/11 x64 ve Microsoft Edge WebView2 Runtime gerekir. Hazır paketleri kullanmak için Rust, Node.js, Perl veya Visual Studio kurmanız gerekmez. Taşınabilir ZIP'i bir klasöre çıkarıp `ShellDock.exe` dosyasını açabilirsiniz.
 
